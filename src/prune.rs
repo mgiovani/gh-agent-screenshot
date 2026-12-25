@@ -24,7 +24,7 @@ pub async fn run_prune(
 ) -> Result<PruneReport> {
     let refs = client.list_refs(owner, repo, "uploads/").await?;
 
-    let threshold = older_than_days as i64;
+    let threshold = i64::try_from(older_than_days).unwrap_or(i64::MAX);
     // GitHub allows 900 REST points a minute; ten reads at a time would pass that on a long list.
     let concurrency = if refs.len() <= 800 { 10 } else { 3 };
     let mut stale: Vec<_> = stream::iter(refs)
@@ -252,5 +252,22 @@ mod tests {
         let result = run_prune(&client(&server), "o", "r", 90, PruneMode::Confirm).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn age_beyond_i64_deletes_nothing() {
+        let server = MockServer::start().await;
+        mount_two_refs(&server).await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let report = run_prune(&client(&server), "o", "r", u64::MAX, PruneMode::Confirm)
+            .await
+            .unwrap();
+
+        assert_eq!(report.deleted_count, 0);
     }
 }
