@@ -1,5 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 
+use crate::error::{Error, Result};
 use crate::upload;
 
 #[derive(Parser)]
@@ -75,9 +76,9 @@ pub struct PruneArgs {
     pub older_than_days: u64,
 }
 
-pub fn split_repo(repo: &str) -> crate::error::Result<(String, String)> {
+pub fn split_repo(repo: &str) -> Result<(String, String)> {
     let Some((owner, r)) = repo.split_once('/') else {
-        return Err(crate::error::Error::ApiError {
+        return Err(Error::ApiError {
             status: 0,
             message: format!(
                 "invalid --repo '{}': expected format 'owner/repo' (e.g. 'myorg/myrepo')",
@@ -113,14 +114,14 @@ impl UploadArgs {
         }
     }
 
-    pub fn validate_overwrite(&self) -> crate::error::Result<()> {
+    pub fn validate_overwrite(&self) -> Result<()> {
         if self.overwrite
             && matches!(
                 self.write_mode(),
                 WriteMode::PrintOnly | WriteMode::NewComment
             )
         {
-            return Err(crate::error::Error::ApiError {
+            return Err(Error::ApiError {
                 status: 0,
                 message: "--overwrite only applies to --edit-body / --update-comment or the default body append".into(),
             });
@@ -128,13 +129,13 @@ impl UploadArgs {
         Ok(())
     }
 
-    pub fn split_repo(&self) -> crate::error::Result<(String, String)> {
+    pub fn split_repo(&self) -> Result<(String, String)> {
         split_repo(&self.repo)
     }
 }
 
 impl PruneArgs {
-    pub fn split_repo(&self) -> crate::error::Result<(String, String)> {
+    pub fn split_repo(&self) -> Result<(String, String)> {
         split_repo(&self.repo)
     }
 }
@@ -145,73 +146,50 @@ mod tests {
     use clap::Parser;
 
     fn parse_upload(args: &[&str]) -> std::result::Result<UploadArgs, clap::Error> {
-        let full_args: Vec<&str> = ["gh-agent-screenshot", "upload"]
-            .iter()
-            .chain(args.iter())
-            .copied()
-            .collect();
-        match Cli::try_parse_from(full_args) {
-            Ok(cli) => match cli.command {
-                Command::Upload(a) => Ok(a),
-                _ => panic!("expected upload subcommand"),
-            },
-            Err(e) => Err(e),
+        let full_args = ["gh-agent-screenshot", "upload"].iter().chain(args);
+        match Cli::try_parse_from(full_args)?.command {
+            Command::Upload(a) => Ok(a),
+            _ => panic!("expected upload subcommand"),
         }
+    }
+
+    fn parse_flags(flags: &[&str]) -> std::result::Result<UploadArgs, clap::Error> {
+        parse_upload(&[&["a.png", "--repo", "o/r", "--issue", "1"], flags].concat())
     }
 
     #[test]
     fn write_mode_defaults_to_edit_body() {
-        let args = parse_upload(&["a.png", "--repo", "o/r", "--issue", "1"]).unwrap();
+        let args = parse_flags(&[]).unwrap();
         assert_eq!(args.write_mode(), WriteMode::EditBody);
     }
 
     #[test]
     fn write_mode_new_comment() {
-        let args =
-            parse_upload(&["a.png", "--repo", "o/r", "--issue", "1", "--new-comment"]).unwrap();
+        let args = parse_flags(&["--new-comment"]).unwrap();
         assert_eq!(args.write_mode(), WriteMode::NewComment);
     }
 
     #[test]
     fn write_mode_update_comment() {
-        let args = parse_upload(&[
-            "a.png",
-            "--repo",
-            "o/r",
-            "--issue",
-            "1",
-            "--update-comment",
-            "123",
-        ])
-        .unwrap();
+        let args = parse_flags(&["--update-comment", "123"]).unwrap();
         assert_eq!(args.write_mode(), WriteMode::UpdateComment(123));
     }
 
     #[test]
     fn write_mode_edit_body() {
-        let args =
-            parse_upload(&["a.png", "--repo", "o/r", "--issue", "1", "--edit-body"]).unwrap();
+        let args = parse_flags(&["--edit-body"]).unwrap();
         assert_eq!(args.write_mode(), WriteMode::EditBody);
     }
 
     #[test]
     fn write_mode_explicit_print_only() {
-        let args =
-            parse_upload(&["a.png", "--repo", "o/r", "--issue", "1", "--print-only"]).unwrap();
+        let args = parse_flags(&["--print-only"]).unwrap();
         assert_eq!(args.write_mode(), WriteMode::PrintOnly);
     }
 
     #[test]
     fn write_mode_conflicting_flags_rejected() {
-        let result = parse_upload(&[
-            "a.png",
-            "--repo",
-            "o/r",
-            "--issue",
-            "1",
-            "--new-comment",
-            "--edit-body",
-        ]);
+        let result = parse_flags(&["--new-comment", "--edit-body"]);
         assert!(
             result.is_err(),
             "conflicting write mode flags must be rejected by clap"
@@ -237,75 +215,32 @@ mod tests {
 
     #[test]
     fn overwrite_flag_parses() {
-        let args =
-            parse_upload(&["a.png", "--repo", "o/r", "--issue", "1", "--overwrite"]).unwrap();
+        let args = parse_flags(&["--overwrite"]).unwrap();
         assert!(args.overwrite);
-        assert!(
-            !parse_upload(&["a.png", "--repo", "o/r", "--issue", "1"])
-                .unwrap()
-                .overwrite
-        );
+        assert!(!parse_flags(&[]).unwrap().overwrite);
     }
 
     #[test]
     fn validate_overwrite_rejected_with_print_only() {
-        let args = parse_upload(&[
-            "a.png",
-            "--repo",
-            "o/r",
-            "--issue",
-            "1",
-            "--print-only",
-            "--overwrite",
-        ])
-        .unwrap();
+        let args = parse_flags(&["--print-only", "--overwrite"]).unwrap();
         assert!(args.validate_overwrite().is_err());
     }
 
     #[test]
     fn validate_overwrite_rejected_with_new_comment() {
-        let args = parse_upload(&[
-            "a.png",
-            "--repo",
-            "o/r",
-            "--issue",
-            "1",
-            "--new-comment",
-            "--overwrite",
-        ])
-        .unwrap();
+        let args = parse_flags(&["--new-comment", "--overwrite"]).unwrap();
         assert!(args.validate_overwrite().is_err());
     }
 
     #[test]
     fn validate_overwrite_allowed_with_edit_body_and_default() {
-        let args =
-            parse_upload(&["a.png", "--repo", "o/r", "--issue", "1", "--overwrite"]).unwrap();
+        let args = parse_flags(&["--overwrite"]).unwrap();
         assert!(args.validate_overwrite().is_ok());
 
-        let args = parse_upload(&[
-            "a.png",
-            "--repo",
-            "o/r",
-            "--issue",
-            "1",
-            "--edit-body",
-            "--overwrite",
-        ])
-        .unwrap();
+        let args = parse_flags(&["--edit-body", "--overwrite"]).unwrap();
         assert!(args.validate_overwrite().is_ok());
 
-        let args = parse_upload(&[
-            "a.png",
-            "--repo",
-            "o/r",
-            "--issue",
-            "1",
-            "--update-comment",
-            "5",
-            "--overwrite",
-        ])
-        .unwrap();
+        let args = parse_flags(&["--update-comment", "5", "--overwrite"]).unwrap();
         assert!(args.validate_overwrite().is_ok());
     }
 }

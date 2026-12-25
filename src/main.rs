@@ -1,20 +1,17 @@
 use gh_agent_screenshot::auth;
-use gh_agent_screenshot::cli::{Cli, Command, PruneArgs, WriteMode};
+use gh_agent_screenshot::cli::{Cli, Command, PruneArgs, UploadArgs, WriteMode};
 use gh_agent_screenshot::error::{Error, Result};
 use gh_agent_screenshot::git_data_api::GitHubClient;
 use gh_agent_screenshot::prune::{run_prune, PruneMode};
-use gh_agent_screenshot::upload;
+use gh_agent_screenshot::upload::{self, Target};
 
 use clap::Parser;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
-    match run().await {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("gh-agent-screenshot: {}", e);
-            std::process::exit(1);
-        }
+    if let Err(e) = run().await {
+        eprintln!("gh-agent-screenshot: {}", e);
+        std::process::exit(1);
     }
 }
 
@@ -26,7 +23,7 @@ async fn run() -> Result<()> {
     }
 }
 
-async fn upload_cmd(args: gh_agent_screenshot::cli::UploadArgs) -> Result<()> {
+async fn upload_cmd(args: UploadArgs) -> Result<()> {
     args.validate_overwrite()?;
 
     for path in &args.files {
@@ -40,75 +37,62 @@ async fn upload_cmd(args: gh_agent_screenshot::cli::UploadArgs) -> Result<()> {
     let token = auth::get_token()?;
     let (owner, repo) = args.split_repo()?;
     let client = GitHubClient::new(token);
-    let write_mode = args.write_mode();
 
     let urls = upload::upload_batch(&client, &owner, &repo, &args.files, args.target()).await?;
     let markdown = upload::compose_markdown(&urls);
 
-    match write_mode {
-        WriteMode::PrintOnly => println!("{}", markdown),
-        WriteMode::NewComment => {
+    match (args.write_mode(), args.overwrite) {
+        (WriteMode::PrintOnly, _) => println!("{}", markdown),
+        (WriteMode::NewComment, _) => {
             let id = client
                 .create_comment(&owner, &repo, args.target().number(), &markdown)
                 .await?;
             println!("{}", id);
         }
-        WriteMode::UpdateComment(comment_id) => {
-            if args.overwrite {
-                client
-                    .update_comment(&owner, &repo, comment_id, &markdown)
-                    .await?;
-            } else {
-                client
-                    .append_comment(&owner, &repo, comment_id, &markdown)
-                    .await?;
-            }
+        (WriteMode::UpdateComment(id), true) => {
+            client.update_comment(&owner, &repo, id, &markdown).await?
         }
-        WriteMode::EditBody => match args.target() {
-            upload::Target::Issue(n) => {
-                if args.overwrite {
-                    client.patch_issue_body(&owner, &repo, n, &markdown).await?;
-                } else {
-                    client
-                        .append_issue_body(&owner, &repo, n, &markdown)
-                        .await?;
-                }
+        (WriteMode::UpdateComment(id), false) => {
+            client.append_comment(&owner, &repo, id, &markdown).await?
+        }
+        (WriteMode::EditBody, overwrite) => match (args.target(), overwrite) {
+            (Target::Issue(n), true) => {
+                client.patch_issue_body(&owner, &repo, n, &markdown).await?
             }
-            upload::Target::Pr(n) => {
-                if args.overwrite {
-                    client.patch_pr_body(&owner, &repo, n, &markdown).await?;
-                } else {
-                    client.append_pr_body(&owner, &repo, n, &markdown).await?;
-                }
+            (Target::Issue(n), false) => {
+                client
+                    .append_issue_body(&owner, &repo, n, &markdown)
+                    .await?
             }
+            (Target::Pr(n), true) => client.patch_pr_body(&owner, &repo, n, &markdown).await?,
+            (Target::Pr(n), false) => client.append_pr_body(&owner, &repo, n, &markdown).await?,
         },
     }
     Ok(())
 }
 
 async fn prune_cmd(args: PruneArgs) -> Result<()> {
-    if args.dry_run && args.confirm {
-        return Err(Error::ApiError {
-            status: 0,
-            message: "--dry-run and --confirm cannot be used together; choose one.".into(),
-        });
-    }
-    if !args.dry_run && !args.confirm {
-        return Err(Error::ApiError {
-            status: 0,
-            message: "prune requires either --dry-run (list stale refs) or --confirm (delete stale refs).".into(),
-        });
-    }
+    let mode = match (args.dry_run, args.confirm) {
+        (true, false) => PruneMode::DryRun,
+        (false, true) => PruneMode::Confirm,
+        (true, true) => {
+            return Err(Error::ApiError {
+                status: 0,
+                message: "--dry-run and --confirm cannot be used together; choose one.".into(),
+            })
+        }
+        (false, false) => {
+            return Err(Error::ApiError {
+                status: 0,
+                message: "prune requires either --dry-run (list stale refs) or --confirm (delete stale refs).".into(),
+            })
+        }
+    };
 
     let (owner, repo) = args.split_repo()?;
     let token = auth::get_token()?;
     let client = GitHubClient::new(token);
 
-    let mode = if args.dry_run {
-        PruneMode::DryRun
-    } else {
-        PruneMode::Confirm
-    };
     let report = run_prune(&client, &owner, &repo, args.older_than_days, mode).await?;
 
     for line in &report.stale_lines {

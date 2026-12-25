@@ -4,13 +4,9 @@ pub fn get_token() -> Result<String> {
     let out = std::process::Command::new("gh")
         .args(["auth", "token"])
         .output()
-        .map_err(|e| {
-            // gh binary not found or could not be executed
-            let _ = e;
-            Error::AuthFailure
-        })?;
+        .map_err(|_| Error::AuthFailure)?;
 
-    if !out.status.success() || out.stdout.is_empty() {
+    if !out.status.success() {
         return Err(Error::AuthFailure);
     }
 
