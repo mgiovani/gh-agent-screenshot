@@ -156,6 +156,34 @@ impl GitHubClient {
         }
     }
 
+    /// The (commit, tree) shas a full ref such as `refs/uploads/pr/1` points at, in one request.
+    pub async fn get_ref_commit(
+        &self,
+        owner: &str,
+        repo: &str,
+        full_ref: &str,
+    ) -> Result<Option<(String, String)>> {
+        #[derive(Deserialize)]
+        struct Commit {
+            tree: Sha,
+        }
+        #[derive(Deserialize)]
+        struct Resp {
+            sha: String,
+            commit: Commit,
+        }
+        let path = format!("commits/{full_ref}");
+        match Self::fetch::<Resp>(self.request(Method::GET, owner, repo, &path)).await {
+            Ok(r) => Ok(Some((r.sha, r.commit.tree.sha))),
+            // This endpoint answers 422, not 404, for a ref that does not exist.
+            Err(Error::ApiError {
+                status: 422,
+                message,
+            }) if message.contains("No commit found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn create_ref(
         &self,
         owner: &str,
@@ -544,6 +572,36 @@ mod tests {
             .create_commit("o", "r", "m", "t", &["p1".to_string()])
             .await
             .unwrap();
+    }
+
+    async fn ref_commit(response: ResponseTemplate) -> Result<Option<(String, String)>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/commits/refs/uploads/pr/1"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server)
+            .get_ref_commit("o", "r", "refs/uploads/pr/1")
+            .await
+    }
+
+    #[tokio::test]
+    async fn get_ref_commit_returns_commit_and_tree() {
+        let body = json!({"sha": "commitsha", "commit": {"tree": {"sha": "treesha"}}});
+        let found = ref_commit(ResponseTemplate::new(200).set_body_json(body)).await;
+        assert_eq!(found.unwrap(), Some(("commitsha".into(), "treesha".into())));
+    }
+
+    #[tokio::test]
+    async fn get_ref_commit_is_none_only_for_a_missing_ref() {
+        let body = json!({"message": "No commit found for SHA: refs/uploads/pr/1"});
+        let missing = ref_commit(ResponseTemplate::new(422).set_body_json(body)).await;
+        assert_eq!(missing.unwrap(), None);
+
+        let other = ref_commit(ResponseTemplate::new(422).set_body_string("other")).await;
+        assert!(matches!(other, Err(Error::ApiError { status: 422, .. })));
     }
 
     #[tokio::test]
