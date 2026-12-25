@@ -80,24 +80,22 @@ pub async fn upload_batch(
 
     let ref_no_prefix = format!("uploads/{}/{}", target.ref_segment(), target.number());
 
-    let existing = client.get_ref(owner, repo, &ref_no_prefix).await?;
-
-    let (base_tree, parents) = match &existing {
-        Some(r) => {
-            let tree_sha = client
-                .get_commit_tree_sha(owner, repo, &r.object_sha)
-                .await?;
-            (Some(tree_sha), vec![r.object_sha.clone()])
-        }
-        None => (None, vec![]),
+    let lookup = async {
+        let Some(r) = client.get_ref(owner, repo, &ref_no_prefix).await? else {
+            return Ok((None, vec![]));
+        };
+        let tree_sha = client
+            .get_commit_tree_sha(owner, repo, &r.object_sha)
+            .await?;
+        Ok((Some(tree_sha), vec![r.object_sha]))
     };
-
-    let blob_shas = futures::future::try_join_all(
+    let blobs = futures::future::try_join_all(
         contents
             .iter()
             .map(|bytes| client.create_blob(owner, repo, bytes)),
-    )
-    .await?;
+    );
+    // If the lookup fails, GitHub garbage-collects the unreferenced blobs.
+    let ((base_tree, parents), blob_shas) = futures::future::try_join(lookup, blobs).await?;
 
     // Sorted by path so the tree API body is deterministic
     let mut tree_entries: Vec<TreeEntry> = file_names
@@ -128,7 +126,7 @@ pub async fn upload_batch(
         .create_commit(owner, repo, &commit_msg, &tree_sha, &parents)
         .await?;
 
-    if existing.is_some() {
+    if base_tree.is_some() {
         client
             .update_ref(owner, repo, &ref_no_prefix, &commit_sha, true)
             .await?;
