@@ -23,14 +23,6 @@ pub async fn run_prune(
 ) -> Result<PruneReport> {
     let refs = client.list_refs(owner, repo, "uploads/").await?;
 
-    if refs.is_empty() {
-        return Ok(PruneReport {
-            stale_lines: vec![],
-            deleted_count: 0,
-            summary: "No stale upload refs found.".into(),
-        });
-    }
-
     let threshold = older_than_days as i64;
     let mut stale = Vec::new();
     for info in refs {
@@ -51,36 +43,32 @@ pub async fn run_prune(
         });
     }
 
-    let stale_lines: Vec<String> = stale
-        .iter()
-        .map(|(info, age_days)| {
-            format!(
-                "Upload ref {} is {} days old and would be deleted.",
-                info.ref_name, age_days
-            )
-        })
-        .collect();
-
     match mode {
         PruneMode::DryRun => Ok(PruneReport {
-            stale_lines,
+            stale_lines: stale
+                .iter()
+                .map(|(info, age_days)| {
+                    format!(
+                        "Upload ref {} is {} days old and would be deleted.",
+                        info.ref_name, age_days
+                    )
+                })
+                .collect(),
             deleted_count: 0,
             summary: String::new(),
         }),
         PruneMode::Confirm => {
-            let mut deleted = 0usize;
             for (info, _) in &stale {
                 let ref_no_prefix = info
                     .ref_name
                     .strip_prefix("refs/")
                     .unwrap_or(&info.ref_name);
                 client.delete_ref(owner, repo, ref_no_prefix).await?;
-                deleted += 1;
             }
             Ok(PruneReport {
                 stale_lines: vec![],
-                deleted_count: deleted,
-                summary: format!("Deleted {} stale upload ref(s).", deleted),
+                deleted_count: stale.len(),
+                summary: format!("Deleted {} stale upload ref(s).", stale.len()),
             })
         }
     }
@@ -89,7 +77,7 @@ pub async fn run_prune(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use chrono::Duration;
     use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -115,25 +103,17 @@ mod tests {
             .mount(server)
             .await;
 
-        let old_date = (Utc::now() - Duration::days(200)).to_rfc3339();
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/commits/old123"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "sha": "old123",
-                "committer": {"date": old_date, "name": "x", "email": "y"},
-                "message": "m",
-                "tree": {"sha": "t", "url": "u"},
-                "parents": []
-            })))
-            .mount(server)
-            .await;
+        mount_commit(server, "old123", 200).await;
+        mount_commit(server, "new456", 10).await;
+    }
 
-        let new_date = (Utc::now() - Duration::days(10)).to_rfc3339();
+    async fn mount_commit(server: &MockServer, sha: &str, age_days: i64) {
+        let date = (Utc::now() - Duration::days(age_days)).to_rfc3339();
         Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/commits/new456"))
+            .and(path(format!("/repos/o/r/git/commits/{sha}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "sha": "new456",
-                "committer": {"date": new_date, "name": "x", "email": "y"},
+                "sha": sha,
+                "committer": {"date": date, "name": "x", "email": "y"},
                 "message": "m",
                 "tree": {"sha": "t", "url": "u"},
                 "parents": []
