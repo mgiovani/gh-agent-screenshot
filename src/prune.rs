@@ -1,6 +1,7 @@
 use chrono::Utc;
+use futures::{stream, StreamExt, TryStreamExt};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::git_data_api::GitHubClient;
 
 pub enum PruneMode {
@@ -24,16 +25,19 @@ pub async fn run_prune(
     let refs = client.list_refs(owner, repo, "uploads/").await?;
 
     let threshold = older_than_days as i64;
-    let mut stale = Vec::new();
-    for info in refs {
-        let date = client
-            .get_commit_date(owner, repo, &info.object_sha)
-            .await?;
-        let age_days = (Utc::now() - date).num_days();
-        if age_days >= threshold {
-            stale.push((info, age_days));
-        }
-    }
+    // GitHub allows 900 REST points a minute; ten reads at a time would pass that on a long list.
+    let concurrency = if refs.len() <= 800 { 10 } else { 3 };
+    let mut stale: Vec<_> = stream::iter(refs)
+        .map(|info| async move {
+            let date = client
+                .get_commit_date(owner, repo, &info.object_sha)
+                .await?;
+            Ok::<_, Error>((info, (Utc::now() - date).num_days()))
+        })
+        .buffered(concurrency)
+        .try_collect()
+        .await?;
+    stale.retain(|(_, age_days)| *age_days >= threshold);
 
     if stale.is_empty() {
         return Ok(PruneReport {
@@ -58,6 +62,7 @@ pub async fn run_prune(
             summary: String::new(),
         }),
         PruneMode::Confirm => {
+            // Serial on purpose: GitHub throttles concurrent writes, and a failure stops the run cleanly.
             for (info, _) in &stale {
                 let ref_no_prefix = info
                     .ref_name
@@ -189,5 +194,63 @@ mod tests {
         assert!(report.stale_lines.is_empty());
         assert_eq!(report.deleted_count, 0);
         assert_eq!(report.summary, "No stale upload refs found.");
+    }
+
+    async fn mount_refs(server: &MockServer, names: &[&str]) {
+        let refs: Vec<_> = names
+            .iter()
+            .map(|n| json!({"ref": format!("refs/uploads/{n}"), "object": {"sha": n}}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/matching-refs/uploads/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(refs))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stale_refs_keep_list_order_when_reads_finish_out_of_order() {
+        let server = MockServer::start().await;
+        mount_refs(&server, &["slow", "fast"]).await;
+        mount_commit(&server, "fast", 200).await;
+        let date = (Utc::now() - Duration::days(200)).to_rfc3339();
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/commits/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"committer": {"date": date}}))
+                    .set_delay(std::time::Duration::from_millis(200)),
+            )
+            .mount(&server)
+            .await;
+
+        let report = run_prune(&client(&server), "o", "r", 90, PruneMode::DryRun)
+            .await
+            .unwrap();
+
+        assert_eq!(report.stale_lines.len(), 2);
+        assert!(report.stale_lines[0].contains("refs/uploads/slow"));
+        assert!(report.stale_lines[1].contains("refs/uploads/fast"));
+    }
+
+    #[tokio::test]
+    async fn failed_date_read_deletes_nothing() {
+        let server = MockServer::start().await;
+        mount_refs(&server, &["stale", "broken"]).await;
+        mount_commit(&server, "stale", 200).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/commits/broken"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let result = run_prune(&client(&server), "o", "r", 90, PruneMode::Confirm).await;
+
+        assert!(result.is_err());
     }
 }
