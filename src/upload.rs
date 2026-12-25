@@ -18,8 +18,7 @@ impl Target {
 
     pub fn number(&self) -> u32 {
         match self {
-            Target::Issue(n) => *n,
-            Target::Pr(n) => *n,
+            Target::Issue(n) | Target::Pr(n) => *n,
         }
     }
 }
@@ -77,56 +76,44 @@ pub async fn upload_batch(
         })
         .collect();
 
-    // Read all files in parallel (non-blocking I/O)
-    let all_bytes = futures::future::try_join_all(file_paths.iter().map(tokio::fs::read)).await?;
+    let contents = futures::future::try_join_all(file_paths.iter().map(tokio::fs::read)).await?;
 
     let ref_no_prefix = format!("uploads/{}/{}", target.ref_segment(), target.number());
-    let full_ref = format!("refs/{}", ref_no_prefix);
 
     let existing = client.get_ref(owner, repo, &ref_no_prefix).await?;
 
-    let base_tree: Option<String> = if let Some(ref r) = existing {
-        Some(
-            client
+    let (base_tree, parents) = match &existing {
+        Some(r) => {
+            let tree_sha = client
                 .get_commit_tree_sha(owner, repo, &r.object_sha)
-                .await?,
-        )
-    } else {
-        None
+                .await?;
+            (Some(tree_sha), vec![r.object_sha.clone()])
+        }
+        None => (None, vec![]),
     };
 
-    // Upload all blobs in parallel, preserving original index for result ordering
-    let blob_futs = all_bytes.iter().enumerate().map(|(i, bytes)| {
-        let bytes = bytes.clone();
-        async move {
-            let sha = client.create_blob(owner, repo, &bytes).await?;
-            Ok::<(usize, String), crate::error::Error>((i, sha))
-        }
-    });
-    let indexed_blobs = futures::future::try_join_all(blob_futs).await?;
+    let blob_shas = futures::future::try_join_all(
+        contents
+            .iter()
+            .map(|bytes| client.create_blob(owner, repo, bytes)),
+    )
+    .await?;
 
-    // Sort tree entries by path so the tree API body is deterministic
-    let mut tree_indexed: Vec<(usize, String, String)> = indexed_blobs
-        .into_iter()
-        .map(|(i, sha)| (i, file_names[i].clone(), sha))
+    // Sorted by path so the tree API body is deterministic
+    let mut tree_entries: Vec<TreeEntry> = file_names
+        .iter()
+        .zip(blob_shas)
+        .map(|(name, sha)| TreeEntry {
+            path: name.clone(),
+            sha,
+        })
         .collect();
-    tree_indexed.sort_by(|a, b| a.1.cmp(&b.1));
-
-    let tree_entries: Vec<TreeEntry> = tree_indexed
-        .into_iter()
-        .map(|(_, name, sha)| TreeEntry { path: name, sha })
-        .collect();
+    tree_entries.sort_by(|a, b| a.path.cmp(&b.path));
 
     let tree_sha = client
         .create_tree(owner, repo, base_tree.as_deref(), &tree_entries)
         .await?;
 
-    let parents: Vec<String> = existing
-        .as_ref()
-        .map(|r| vec![r.object_sha.clone()])
-        .unwrap_or_default();
-
-    // Single-file message matches legacy upload_single output; multi-file uses new format
     let commit_msg = if file_names.len() == 1 {
         format!("upload {}", file_names[0])
     } else {
@@ -141,17 +128,16 @@ pub async fn upload_batch(
         .create_commit(owner, repo, &commit_msg, &tree_sha, &parents)
         .await?;
 
-    if existing.is_none() {
-        client
-            .create_ref(owner, repo, &full_ref, &commit_sha)
-            .await?;
-    } else {
+    if existing.is_some() {
         client
             .update_ref(owner, repo, &ref_no_prefix, &commit_sha, true)
             .await?;
+    } else {
+        client
+            .create_ref(owner, repo, &format!("refs/{ref_no_prefix}"), &commit_sha)
+            .await?;
     }
 
-    // Return URLs in input order (file_names preserves original order)
     Ok(file_names
         .iter()
         .map(|name| embed_url(owner, repo, &commit_sha, name))
@@ -181,9 +167,9 @@ pub fn compose_markdown(urls: &[EmbedUrl]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git_data_api::GitHubClient;
-    use serde_json::json;
-    use wiremock::matchers::{method, path};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde_json::{json, Value};
+    use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn client(server: &MockServer) -> GitHubClient {
@@ -236,96 +222,27 @@ mod tests {
         assert!(s.ends_with("?raw=true"));
     }
 
-    // ── upload_single flows ────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn upload_single_first_upload_no_existing_ref() {
-        let server = MockServer::start().await;
-
+    async fn mock_ref_missing(server: &MockServer, ref_no_prefix: &str) {
         Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/ref/uploads/issue/42"))
+            .and(path(format!("/repos/o/r/git/ref/{ref_no_prefix}")))
             .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "blobsha1", "url": "x"})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // body must omit base_tree
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/trees"))
-            .and(wiremock::matchers::body_json(json!({
-                "tree": [{"path": "test_first_upload.png", "mode": "100644", "type": "blob", "sha": "blobsha1"}]
-            })))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "treesha1"})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // body must have parents: []
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/commits"))
-            .and(wiremock::matchers::body_json(json!({
-                "message": "upload test_first_upload.png",
-                "tree": "treesha1",
-                "parents": []
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "commitsha1"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // body must use full ref name
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/refs"))
-            .and(wiremock::matchers::body_json(json!({
-                "ref": "refs/uploads/issue/42",
-                "sha": "commitsha1"
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let tmp = std::env::temp_dir().join("test_first_upload.png");
-        std::fs::write(&tmp, b"fake png data").unwrap();
-
-        let result = upload_single(&client(&server), "o", "r", &tmp, Target::Issue(42))
-            .await
-            .unwrap();
-
-        let _ = std::fs::remove_file(&tmp);
-
-        assert_eq!(
-            result.to_string(),
-            "https://github.com/o/r/blob/commitsha1/test_first_upload.png?raw=true"
-        );
     }
 
-    #[tokio::test]
-    async fn upload_single_repeat_upload_ref_exists() {
-        let server = MockServer::start().await;
-
+    /// The ref points at commit `oldcommit`, whose tree is `oldtree`.
+    async fn mock_ref_exists(server: &MockServer, ref_no_prefix: &str) {
         Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/ref/uploads/issue/42"))
+            .and(path(format!("/repos/o/r/git/ref/{ref_no_prefix}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "ref": "refs/uploads/issue/42",
+                "ref": format!("refs/{ref_no_prefix}"),
                 "object": {"sha": "oldcommit", "type": "commit", "url": "x"}
             })))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
 
-        // get_commit_tree_sha fetches commit to retrieve tree sha
         Mock::given(method("GET"))
             .and(path("/repos/o/r/git/commits/oldcommit"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -334,128 +251,163 @@ mod tests {
                 "parents": []
             })))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
+    }
 
+    /// One blob per file, each with its own sha, so a sha paired with the wrong path fails.
+    async fn mock_blobs(server: &MockServer, names: &[&str]) {
+        for name in names {
+            let request = json!({"content": STANDARD.encode(name), "encoding": "base64"});
+            let response = json!({"sha": format!("blob-{name}"), "url": "x"});
+            mock_post(server, "blobs", request, response).await;
+        }
+    }
+
+    /// Expect exactly one POST to `git/<endpoint>` with exactly this body.
+    async fn mock_post(server: &MockServer, endpoint: &str, request: Value, response: Value) {
         Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "blobsha2", "url": "x"})),
-            )
+            .and(path(format!("/repos/o/r/git/{endpoint}")))
+            .and(body_json(request))
+            .respond_with(ResponseTemplate::new(201).set_body_json(response))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
+    }
 
-        // body must include base_tree
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/trees"))
-            .and(wiremock::matchers::body_json(json!({
-                "base_tree": "oldtree",
-                "tree": [{"path": "test_repeat_upload.png", "mode": "100644", "type": "blob", "sha": "blobsha2"}]
-            })))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "treesha2"})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // body must have parents: ["oldcommit"]
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/commits"))
-            .and(wiremock::matchers::body_json(json!({
-                "message": "upload test_repeat_upload.png",
-                "tree": "treesha2",
-                "parents": ["oldcommit"]
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "commitsha2"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // PATCH with force: true
+    async fn mock_ref_force_update(server: &MockServer, ref_no_prefix: &str, sha: &str) {
         Mock::given(method("PATCH"))
-            .and(path("/repos/o/r/git/refs/uploads/issue/42"))
-            .and(wiremock::matchers::body_json(json!({
-                "sha": "commitsha2",
-                "force": true
-            })))
+            .and(path(format!("/repos/o/r/git/refs/{ref_no_prefix}")))
+            .and(body_json(json!({"sha": sha, "force": true})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
+    }
 
-        let tmp = std::env::temp_dir().join("test_repeat_upload.png");
-        std::fs::write(&tmp, b"fake png data v2").unwrap();
+    fn tree_item(path: &str) -> Value {
+        json!({"path": path, "mode": "100644", "type": "blob", "sha": format!("blob-{path}")})
+    }
 
-        let result = upload_single(&client(&server), "o", "r", &tmp, Target::Issue(42))
-            .await
-            .unwrap();
+    /// Tests run in parallel and share the temp dir, so file names must be unique per test.
+    fn write_tmp(name: &str) -> PathBuf {
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, name).unwrap();
+        file
+    }
 
-        let _ = std::fs::remove_file(&tmp);
+    async fn run_single(server: &MockServer, name: &str, target: Target) -> String {
+        let file = write_tmp(name);
+        let result = upload_single(&client(server), "o", "r", &file, target).await;
+        let _ = std::fs::remove_file(&file);
+        result.unwrap().to_string()
+    }
+
+    async fn run_batch(server: &MockServer, names: &[&str], target: Target) -> Vec<String> {
+        let files: Vec<PathBuf> = names.iter().map(|name| write_tmp(name)).collect();
+        let result = upload_batch(&client(server), "o", "r", &files, target).await;
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+        result.unwrap().iter().map(EmbedUrl::to_string).collect()
+    }
+
+    // ── upload_single flows ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn upload_single_first_upload_no_existing_ref() {
+        let server = MockServer::start().await;
+        mock_ref_missing(&server, "uploads/issue/42").await;
+        mock_blobs(&server, &["test_first_upload.png"]).await;
+        mock_post(
+            &server,
+            "trees",
+            json!({"tree": [tree_item("test_first_upload.png")]}),
+            json!({"sha": "treesha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "commits",
+            json!({"message": "upload test_first_upload.png", "tree": "treesha", "parents": []}),
+            json!({"sha": "commitsha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "refs",
+            json!({"ref": "refs/uploads/issue/42", "sha": "commitsha"}),
+            json!({}),
+        )
+        .await;
 
         assert_eq!(
-            result.to_string(),
-            "https://github.com/o/r/blob/commitsha2/test_repeat_upload.png?raw=true"
+            run_single(&server, "test_first_upload.png", Target::Issue(42)).await,
+            "https://github.com/o/r/blob/commitsha/test_first_upload.png?raw=true"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_single_repeat_upload_ref_exists() {
+        let server = MockServer::start().await;
+        mock_ref_exists(&server, "uploads/issue/42").await;
+        mock_blobs(&server, &["test_repeat_upload.png"]).await;
+        mock_post(
+            &server,
+            "trees",
+            json!({"base_tree": "oldtree", "tree": [tree_item("test_repeat_upload.png")]}),
+            json!({"sha": "treesha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "commits",
+            json!({
+                "message": "upload test_repeat_upload.png",
+                "tree": "treesha",
+                "parents": ["oldcommit"]
+            }),
+            json!({"sha": "commitsha"}),
+        )
+        .await;
+        mock_ref_force_update(&server, "uploads/issue/42", "commitsha").await;
+
+        assert_eq!(
+            run_single(&server, "test_repeat_upload.png", Target::Issue(42)).await,
+            "https://github.com/o/r/blob/commitsha/test_repeat_upload.png?raw=true"
         );
     }
 
     #[tokio::test]
     async fn target_pr_variant_uses_singular_pr_in_ref_path() {
         let server = MockServer::start().await;
+        mock_ref_missing(&server, "uploads/pr/7").await;
+        mock_blobs(&server, &["test_pr_upload.png"]).await;
+        mock_post(
+            &server,
+            "trees",
+            json!({"tree": [tree_item("test_pr_upload.png")]}),
+            json!({"sha": "treesha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "commits",
+            json!({"message": "upload test_pr_upload.png", "tree": "treesha", "parents": []}),
+            json!({"sha": "commitsha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "refs",
+            json!({"ref": "refs/uploads/pr/7", "sha": "commitsha"}),
+            json!({}),
+        )
+        .await;
 
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/ref/uploads/pr/7"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "bs", "url": "x"})),
-            )
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/trees"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "ts"})))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/commits"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "cs"})))
-            .mount(&server)
-            .await;
-
-        // singular "pr", not "prs"
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/refs"))
-            .and(wiremock::matchers::body_json(json!({
-                "ref": "refs/uploads/pr/7",
-                "sha": "cs"
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let tmp = std::env::temp_dir().join("test_pr_upload.png");
-        std::fs::write(&tmp, b"img").unwrap();
-
-        let result = upload_single(&client(&server), "o", "r", &tmp, Target::Pr(7))
-            .await
-            .unwrap();
-
-        let _ = std::fs::remove_file(&tmp);
-
-        assert!(
-            result.to_string().contains("/blob/cs/test_pr_upload.png"),
-            "URL should contain commit sha and filename: {}",
-            result
+        assert_eq!(
+            run_single(&server, "test_pr_upload.png", Target::Pr(7)).await,
+            "https://github.com/o/r/blob/commitsha/test_pr_upload.png?raw=true"
         );
     }
 
@@ -464,344 +416,160 @@ mod tests {
     #[tokio::test]
     async fn upload_batch_two_files_first_upload_no_base_tree() {
         let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/ref/uploads/issue/1"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // Both blobs respond with the same sha; sorted tree entries become deterministic
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "blobsha", "url": "x"})),
-            )
-            .expect(2)
-            .mount(&server)
-            .await;
-
-        // Entries sorted by path: batch1_alpha before batch1_zulu; no base_tree
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/trees"))
-            .and(wiremock::matchers::body_json(json!({
-                "tree": [
-                    {"path": "batch1_alpha.png", "mode": "100644", "type": "blob", "sha": "blobsha"},
-                    {"path": "batch1_zulu.png",  "mode": "100644", "type": "blob", "sha": "blobsha"}
-                ]
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "treesha"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/commits"))
-            .and(wiremock::matchers::body_json(json!({
+        let names = ["batch1_alpha.png", "batch1_zulu.png"];
+        mock_ref_missing(&server, "uploads/issue/1").await;
+        mock_blobs(&server, &names).await;
+        mock_post(
+            &server,
+            "trees",
+            json!({"tree": [tree_item("batch1_alpha.png"), tree_item("batch1_zulu.png")]}),
+            json!({"sha": "treesha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "commits",
+            json!({
                 "message": "upload 2 file(s): batch1_alpha.png, batch1_zulu.png",
                 "tree": "treesha",
                 "parents": []
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "commitsha"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/refs"))
-            .and(wiremock::matchers::body_json(json!({
-                "ref": "refs/uploads/issue/1",
-                "sha": "commitsha"
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let tmp = std::env::temp_dir();
-        let f1 = tmp.join("batch1_alpha.png");
-        let f2 = tmp.join("batch1_zulu.png");
-        std::fs::write(&f1, b"fake alpha").unwrap();
-        std::fs::write(&f2, b"fake zulu").unwrap();
-
-        let result = upload_batch(
-            &client(&server),
-            "o",
-            "r",
-            &[f1.clone(), f2.clone()],
-            Target::Issue(1),
+            }),
+            json!({"sha": "commitsha"}),
         )
-        .await
-        .unwrap();
+        .await;
+        mock_post(
+            &server,
+            "refs",
+            json!({"ref": "refs/uploads/issue/1", "sha": "commitsha"}),
+            json!({}),
+        )
+        .await;
 
-        let _ = std::fs::remove_file(&f1);
-        let _ = std::fs::remove_file(&f2);
-
-        assert_eq!(result.len(), 2);
-        assert!(
-            result[0].to_string().contains("batch1_alpha.png"),
-            "first URL must be for alpha file, got: {}",
-            result[0]
-        );
-        assert!(
-            result[1].to_string().contains("batch1_zulu.png"),
-            "second URL must be for zulu file, got: {}",
-            result[1]
+        assert_eq!(
+            run_batch(&server, &names, Target::Issue(1)).await,
+            [
+                "https://github.com/o/r/blob/commitsha/batch1_alpha.png?raw=true",
+                "https://github.com/o/r/blob/commitsha/batch1_zulu.png?raw=true",
+            ]
         );
     }
 
     #[tokio::test]
     async fn upload_batch_two_files_repeat_upload_with_base_tree() {
         let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/ref/uploads/issue/2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "ref": "refs/uploads/issue/2",
-                "object": {"sha": "oldcommit", "type": "commit", "url": "x"}
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/commits/oldcommit"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "sha": "oldcommit",
-                "tree": {"sha": "oldtree", "url": "x"},
-                "parents": []
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "blobsha", "url": "x"})),
-            )
-            .expect(2)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/trees"))
-            .and(wiremock::matchers::body_json(json!({
+        let names = ["batch2_alpha.png", "batch2_zulu.png"];
+        mock_ref_exists(&server, "uploads/issue/2").await;
+        mock_blobs(&server, &names).await;
+        mock_post(
+            &server,
+            "trees",
+            json!({
                 "base_tree": "oldtree",
-                "tree": [
-                    {"path": "batch2_alpha.png", "mode": "100644", "type": "blob", "sha": "blobsha"},
-                    {"path": "batch2_zulu.png",  "mode": "100644", "type": "blob", "sha": "blobsha"}
-                ]
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "treesha2"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/commits"))
-            .and(wiremock::matchers::body_json(json!({
-                "message": "upload 2 file(s): batch2_alpha.png, batch2_zulu.png",
-                "tree": "treesha2",
-                "parents": ["oldcommit"]
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "commitsha2"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("PATCH"))
-            .and(path("/repos/o/r/git/refs/uploads/issue/2"))
-            .and(wiremock::matchers::body_json(json!({
-                "sha": "commitsha2",
-                "force": true
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let tmp = std::env::temp_dir();
-        let f1 = tmp.join("batch2_alpha.png");
-        let f2 = tmp.join("batch2_zulu.png");
-        std::fs::write(&f1, b"fake alpha v2").unwrap();
-        std::fs::write(&f2, b"fake zulu v2").unwrap();
-
-        let result = upload_batch(
-            &client(&server),
-            "o",
-            "r",
-            &[f1.clone(), f2.clone()],
-            Target::Issue(2),
+                "tree": [tree_item("batch2_alpha.png"), tree_item("batch2_zulu.png")]
+            }),
+            json!({"sha": "treesha"}),
         )
-        .await
-        .unwrap();
+        .await;
+        mock_post(
+            &server,
+            "commits",
+            json!({
+                "message": "upload 2 file(s): batch2_alpha.png, batch2_zulu.png",
+                "tree": "treesha",
+                "parents": ["oldcommit"]
+            }),
+            json!({"sha": "commitsha"}),
+        )
+        .await;
+        mock_ref_force_update(&server, "uploads/issue/2", "commitsha").await;
 
-        let _ = std::fs::remove_file(&f1);
-        let _ = std::fs::remove_file(&f2);
-
-        assert_eq!(result.len(), 2);
-        assert!(result[0].to_string().contains("batch2_alpha.png"));
-        assert!(result[1].to_string().contains("batch2_zulu.png"));
+        assert_eq!(
+            run_batch(&server, &names, Target::Issue(2)).await,
+            [
+                "https://github.com/o/r/blob/commitsha/batch2_alpha.png?raw=true",
+                "https://github.com/o/r/blob/commitsha/batch2_zulu.png?raw=true",
+            ]
+        );
     }
 
     #[tokio::test]
     async fn upload_batch_preserves_input_order() {
-        // Input order: c, a, b — tree must be sorted (a, b, c) but URLs returned in input order
+        // The tree is sorted by path; the commit message and the URLs keep input order.
         let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/ref/uploads/issue/3"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "blobsha", "url": "x"})),
-            )
-            .expect(3)
-            .mount(&server)
-            .await;
-
-        // Tree entries sorted alphabetically: order_a, order_b, order_c
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/trees"))
-            .and(wiremock::matchers::body_json(json!({
-                "tree": [
-                    {"path": "order_a.png", "mode": "100644", "type": "blob", "sha": "blobsha"},
-                    {"path": "order_b.png", "mode": "100644", "type": "blob", "sha": "blobsha"},
-                    {"path": "order_c.png", "mode": "100644", "type": "blob", "sha": "blobsha"}
-                ]
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "treesha3"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // Commit message lists files in input order: c, a, b
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/commits"))
-            .and(wiremock::matchers::body_json(json!({
-                "message": "upload 3 file(s): order_c.png, order_a.png, order_b.png",
-                "tree": "treesha3",
-                "parents": []
-            })))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "commitsha3"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/refs"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let tmp = std::env::temp_dir();
-        let fc = tmp.join("order_c.png");
-        let fa = tmp.join("order_a.png");
-        let fb = tmp.join("order_b.png");
-        std::fs::write(&fc, b"data c").unwrap();
-        std::fs::write(&fa, b"data a").unwrap();
-        std::fs::write(&fb, b"data b").unwrap();
-
-        // Pass in order: c, a, b
-        let result = upload_batch(
-            &client(&server),
-            "o",
-            "r",
-            &[fc.clone(), fa.clone(), fb.clone()],
-            Target::Issue(3),
+        let names = ["order_c.png", "order_a.png", "order_b.png"];
+        mock_ref_missing(&server, "uploads/issue/3").await;
+        mock_blobs(&server, &names).await;
+        mock_post(
+            &server,
+            "trees",
+            json!({"tree": [
+                tree_item("order_a.png"),
+                tree_item("order_b.png"),
+                tree_item("order_c.png")
+            ]}),
+            json!({"sha": "treesha"}),
         )
-        .await
-        .unwrap();
+        .await;
+        mock_post(
+            &server,
+            "commits",
+            json!({
+                "message": "upload 3 file(s): order_c.png, order_a.png, order_b.png",
+                "tree": "treesha",
+                "parents": []
+            }),
+            json!({"sha": "commitsha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "refs",
+            json!({"ref": "refs/uploads/issue/3", "sha": "commitsha"}),
+            json!({}),
+        )
+        .await;
 
-        let _ = std::fs::remove_file(&fc);
-        let _ = std::fs::remove_file(&fa);
-        let _ = std::fs::remove_file(&fb);
-
-        assert_eq!(result.len(), 3);
-        assert!(
-            result[0].to_string().contains("order_c.png"),
-            "result[0] must be c (input order), got: {}",
-            result[0]
-        );
-        assert!(
-            result[1].to_string().contains("order_a.png"),
-            "result[1] must be a (input order), got: {}",
-            result[1]
-        );
-        assert!(
-            result[2].to_string().contains("order_b.png"),
-            "result[2] must be b (input order), got: {}",
-            result[2]
+        assert_eq!(
+            run_batch(&server, &names, Target::Issue(3)).await,
+            [
+                "https://github.com/o/r/blob/commitsha/order_c.png?raw=true",
+                "https://github.com/o/r/blob/commitsha/order_a.png?raw=true",
+                "https://github.com/o/r/blob/commitsha/order_b.png?raw=true",
+            ]
         );
     }
 
     #[tokio::test]
     async fn upload_batch_single_file_matches_upload_single_shape() {
-        // Verifies 1-file batch uses exactly 1 blob, 1 tree, 1 commit, 1 ref op
         let server = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/ref/uploads/issue/4"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(201).set_body_json(json!({"sha": "bs", "url": "x"})),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/trees"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "ts"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/commits"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "cs"})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/refs"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let tmp = std::env::temp_dir().join("batch_shape_single.png");
-        std::fs::write(&tmp, b"single file data").unwrap();
-
-        let result = upload_batch(
-            &client(&server),
-            "o",
-            "r",
-            std::slice::from_ref(&tmp),
-            Target::Issue(4),
+        mock_ref_missing(&server, "uploads/issue/4").await;
+        mock_blobs(&server, &["batch_shape_single.png"]).await;
+        mock_post(
+            &server,
+            "trees",
+            json!({"tree": [tree_item("batch_shape_single.png")]}),
+            json!({"sha": "treesha"}),
         )
-        .await
-        .unwrap();
+        .await;
+        mock_post(
+            &server,
+            "commits",
+            json!({"message": "upload batch_shape_single.png", "tree": "treesha", "parents": []}),
+            json!({"sha": "commitsha"}),
+        )
+        .await;
+        mock_post(
+            &server,
+            "refs",
+            json!({"ref": "refs/uploads/issue/4", "sha": "commitsha"}),
+            json!({}),
+        )
+        .await;
 
-        let _ = std::fs::remove_file(&tmp);
-
-        assert_eq!(result.len(), 1);
-        assert!(result[0].to_string().contains("batch_shape_single.png"));
+        assert_eq!(
+            run_batch(&server, &["batch_shape_single.png"], Target::Issue(4)).await,
+            ["https://github.com/o/r/blob/commitsha/batch_shape_single.png?raw=true"]
+        );
     }
 
     // ── compose_markdown tests ─────────────────────────────────────────────────
