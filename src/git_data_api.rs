@@ -1046,6 +1046,108 @@ mod tests {
         ));
     }
 
+    async fn blob_error(response: ResponseTemplate) -> Error {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/blobs"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        client(&server)
+            .create_blob("o", "r", b"x")
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn char_403_with_rate_limit_text_maps_to_rate_limited() {
+        let err =
+            blob_error(ResponseTemplate::new(403).set_body_string("API rate limit exceeded for x"))
+                .await;
+        assert!(matches!(err, Error::RateLimited { retry_after: None }));
+    }
+
+    #[tokio::test]
+    async fn char_other_statuses_keep_code_and_raw_body() {
+        for code in [304, 403, 404, 422, 500] {
+            let body = if code == 304 { "" } else { "raw body" };
+            let err = blob_error(ResponseTemplate::new(code).set_body_string(body)).await;
+            assert!(
+                matches!(&err, Error::ApiError { status, message } if *status == code && message == body),
+                "{code}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn char_429_without_numeric_retry_after_has_none() {
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        for response in [
+            ResponseTemplate::new(429),
+            ResponseTemplate::new(429).append_header("retry-after", date),
+        ] {
+            let err = blob_error(response).await;
+            assert!(matches!(err, Error::RateLimited { retry_after: None }));
+        }
+    }
+
+    #[tokio::test]
+    async fn char_success_with_undecodable_body_maps_to_network() {
+        let err = blob_error(ResponseTemplate::new(201)).await;
+        assert!(matches!(err, Error::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn char_get_ref_maps_non_404_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+        let result = client(&server).get_ref("o", "r", "x").await;
+        assert!(matches!(result, Err(Error::EmptyRepo)));
+    }
+
+    #[tokio::test]
+    async fn char_get_commit_tree_sha_reads_nested_sha_and_sends_api_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/commits/abc"))
+            .and(header("authorization", "Bearer test-token"))
+            .and(header("accept", "application/vnd.github+json"))
+            .and(header("x-github-api-version", "2022-11-28"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"sha": "abc", "tree": {"sha": "treesha"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let sha = client(&server)
+            .get_commit_tree_sha("o", "r", "abc")
+            .await
+            .unwrap();
+        assert_eq!(sha, "treesha");
+    }
+
+    #[tokio::test]
+    async fn char_unit_methods_accept_empty_2xx_body() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(6)
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        c.create_ref("o", "r", "refs/x", "s").await.unwrap();
+        c.update_ref("o", "r", "x", "s", false).await.unwrap();
+        c.delete_ref("o", "r", "x").await.unwrap();
+        c.update_comment("o", "r", 1, "b").await.unwrap();
+        c.patch_issue_body("o", "r", 1, "b").await.unwrap();
+        c.patch_pr_body("o", "r", 1, "b").await.unwrap();
+    }
+
     #[tokio::test]
     async fn user_agent_header_sent_on_every_request() {
         let server = MockServer::start().await;
