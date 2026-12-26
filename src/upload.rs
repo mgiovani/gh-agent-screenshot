@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::git_data_api::{GitHubClient, TreeEntry};
 
 pub enum Target {
@@ -57,6 +57,27 @@ pub fn embed_url(owner: &str, repo: &str, commit_sha: &str, file_name: &str) -> 
     ))
 }
 
+const MAX_REF_WRITES: usize = 5;
+
+/// One tree path per file. A repeated name gets a number, so before/a.png and after/a.png both survive.
+fn unique_file_names(file_paths: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::with_capacity(file_paths.len());
+    for file_path in file_paths {
+        let base = file_path
+            .file_name()
+            .expect("file_path must have a file name component")
+            .to_string_lossy();
+        let mut name = base.to_string();
+        let mut copy = 2;
+        while names.contains(&name) {
+            name = format!("{copy}-{base}");
+            copy += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
 /// Upload multiple files as one atomic commit (all blobs in parallel, one tree, one commit).
 /// Returns embed URLs in the same order as `file_paths`.
 pub async fn upload_batch(
@@ -66,21 +87,13 @@ pub async fn upload_batch(
     file_paths: &[PathBuf],
     target: Target,
 ) -> Result<Vec<EmbedUrl>> {
-    let file_names: Vec<String> = file_paths
-        .iter()
-        .map(|p| {
-            p.file_name()
-                .expect("file_path must have a file name component")
-                .to_string_lossy()
-                .to_string()
-        })
-        .collect();
+    let file_names = unique_file_names(file_paths);
 
     let contents = futures::future::try_join_all(file_paths.iter().map(tokio::fs::read)).await?;
 
     let ref_no_prefix = format!("uploads/{}/{}", target.ref_segment(), target.number());
 
-    let lookup = async {
+    let lookup = || async {
         let Some(r) = client.get_ref(owner, repo, &ref_no_prefix).await? else {
             return Ok((None, vec![]));
         };
@@ -95,7 +108,8 @@ pub async fn upload_batch(
             .map(|bytes| client.create_blob(owner, repo, bytes)),
     );
     // If the lookup fails, GitHub garbage-collects the unreferenced blobs.
-    let ((base_tree, parents), blob_shas) = futures::future::try_join(lookup, blobs).await?;
+    let ((mut base_tree, mut parents), blob_shas) =
+        futures::future::try_join(lookup(), blobs).await?;
 
     // Sorted by path so the tree API body is deterministic
     let mut tree_entries: Vec<TreeEntry> = file_names
@@ -108,10 +122,6 @@ pub async fn upload_batch(
         .collect();
     tree_entries.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let tree_sha = client
-        .create_tree(owner, repo, base_tree.as_deref(), &tree_entries)
-        .await?;
-
     let commit_msg = if file_names.len() == 1 {
         format!("upload {}", file_names[0])
     } else {
@@ -122,19 +132,33 @@ pub async fn upload_batch(
         )
     };
 
-    let commit_sha = client
-        .create_commit(owner, repo, &commit_msg, &tree_sha, &parents)
-        .await?;
-
-    if base_tree.is_some() {
-        client
-            .update_ref(owner, repo, &ref_no_prefix, &commit_sha, true)
+    let mut ref_writes = 1;
+    let commit_sha = loop {
+        let tree_sha = client
+            .create_tree(owner, repo, base_tree.as_deref(), &tree_entries)
             .await?;
-    } else {
-        client
-            .create_ref(owner, repo, &format!("refs/{ref_no_prefix}"), &commit_sha)
+        let commit_sha = client
+            .create_commit(owner, repo, &commit_msg, &tree_sha, &parents)
             .await?;
-    }
+        let written = if base_tree.is_some() {
+            client
+                .update_ref(owner, repo, &ref_no_prefix, &commit_sha, false)
+                .await
+        } else {
+            client
+                .create_ref(owner, repo, &format!("refs/{ref_no_prefix}"), &commit_sha)
+                .await
+        };
+        match written {
+            Ok(()) => break commit_sha,
+            // Another upload moved the ref since the lookup: build on its commit so both images stay reachable.
+            Err(Error::ApiError { status: 422, .. }) if ref_writes < MAX_REF_WRITES => {
+                ref_writes += 1;
+                (base_tree, parents) = lookup().await?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
 
     Ok(file_names
         .iter()
@@ -273,10 +297,10 @@ mod tests {
             .await;
     }
 
-    async fn mock_ref_force_update(server: &MockServer, ref_no_prefix: &str, sha: &str) {
+    async fn mock_ref_update(server: &MockServer, ref_no_prefix: &str, sha: &str) {
         Mock::given(method("PATCH"))
             .and(path(format!("/repos/o/r/git/refs/{ref_no_prefix}")))
-            .and(body_json(json!({"sha": sha, "force": true})))
+            .and(body_json(json!({"sha": sha, "force": false})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
             .expect(1)
             .mount(server)
@@ -368,7 +392,7 @@ mod tests {
             json!({"sha": "commitsha"}),
         )
         .await;
-        mock_ref_force_update(&server, "uploads/issue/42", "commitsha").await;
+        mock_ref_update(&server, "uploads/issue/42", "commitsha").await;
 
         assert_eq!(
             run_single(&server, "test_repeat_upload.png", Target::Issue(42)).await,
@@ -479,7 +503,7 @@ mod tests {
             json!({"sha": "commitsha"}),
         )
         .await;
-        mock_ref_force_update(&server, "uploads/issue/2", "commitsha").await;
+        mock_ref_update(&server, "uploads/issue/2", "commitsha").await;
 
         assert_eq!(
             run_batch(&server, &names, Target::Issue(2)).await,
@@ -567,6 +591,109 @@ mod tests {
         assert_eq!(
             run_batch(&server, &["batch_shape_single.png"], Target::Issue(4)).await,
             ["https://github.com/o/r/blob/commitsha/batch_shape_single.png?raw=true"]
+        );
+    }
+
+    /// The ref moves from missing to `theirs` while this upload runs, so its first write is rejected.
+    #[tokio::test]
+    async fn lost_ref_race_rebuilds_on_the_winning_commit() {
+        let server = MockServer::start().await;
+        let name = "lost_race.png";
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/ref/uploads/issue/5"))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mock_ref_exists(&server, "uploads/issue/5").await;
+        mock_blobs(&server, &[name]).await;
+        let message = format!("upload {name}");
+        for (tree, commit) in [
+            (
+                json!({"tree": [tree_item(name)]}),
+                json!({"message": message, "tree": "tree1", "parents": []}),
+            ),
+            (
+                json!({"base_tree": "oldtree", "tree": [tree_item(name)]}),
+                json!({"message": message, "tree": "tree2", "parents": ["oldcommit"]}),
+            ),
+        ] {
+            let tree_sha = commit["tree"].clone();
+            let commit_sha = format!("commit-{}", tree_sha.as_str().unwrap());
+            mock_post(&server, "trees", tree, json!({"sha": tree_sha})).await;
+            mock_post(&server, "commits", commit, json!({"sha": commit_sha})).await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/refs"))
+            .respond_with(ResponseTemplate::new(422))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mock_ref_update(&server, "uploads/issue/5", "commit-tree2").await;
+
+        assert_eq!(
+            run_single(&server, name, Target::Issue(5)).await,
+            "https://github.com/o/r/blob/commit-tree2/lost_race.png?raw=true"
+        );
+    }
+
+    async fn failing_upload(server: &MockServer, name: &str) -> Error {
+        let file = write_tmp(name);
+        let result = upload_single(&client(server), "o", "r", &file, Target::Issue(6)).await;
+        let _ = std::fs::remove_file(&file);
+        result.err().expect("the upload must fail")
+    }
+
+    #[tokio::test]
+    async fn rejected_ref_write_gives_up_after_five_attempts() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/refs"))
+            .respond_with(ResponseTemplate::new(422))
+            .expect(5)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "s"})))
+            .mount(&server)
+            .await;
+
+        let err = failing_upload(&server, "always_rejected.png").await;
+        assert!(matches!(err, Error::ApiError { status: 422, .. }));
+    }
+
+    #[tokio::test]
+    async fn failed_lookup_writes_no_tree_commit_or_ref() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/blobs"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "s"})))
+            .mount(&server)
+            .await;
+
+        let err = failing_upload(&server, "failed_lookup.png").await;
+        assert!(matches!(err, Error::ApiError { status: 500, .. }));
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| r.method.as_str() == "GET" || r.url.path().ends_with("/blobs")));
+    }
+
+    #[test]
+    fn repeated_file_names_get_distinct_paths() {
+        let paths = ["before/a.png", "after/a.png", "2-a.png", "b.png"].map(PathBuf::from);
+        assert_eq!(
+            unique_file_names(&paths),
+            ["a.png", "2-a.png", "2-2-a.png", "b.png"]
         );
     }
 
