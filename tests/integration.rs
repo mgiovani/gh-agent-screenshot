@@ -16,7 +16,7 @@
 //!
 //! Tests that call the real API are tagged `#[ignore]` so a bare `cargo test` stays hermetic
 //! (no network calls). Pass `--include-ignored` explicitly to exercise the real API.
-//! The `char_*` tests run the binary on paths that fail before any network access.
+//! The `assert_cli_error` tests run the binary on paths that fail before any network access.
 
 use gh_agent_screenshot::{
     git_data_api::GitHubClient,
@@ -172,15 +172,8 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test.
 const NOT_AUTHENTICATED: &str = "Not authenticated with GitHub. Run 'gh auth login' to set up \
      credentials, then retry.";
 
-fn api_error(message: &str) -> String {
-    format!(
-        "GitHub API call failed (HTTP 0): {message}. Verify your token has the required \
-         permissions and the repository exists."
-    )
-}
-
 #[test]
-fn char_upload_missing_file() {
+fn upload_missing_file() {
     assert_cli_error(
         &["upload", FIXTURE, "missing.png", "--repo", "o/r", "--issue", "1"],
         "Image file 'missing.png' not found. Check that the path exists and is readable, then retry.",
@@ -188,7 +181,7 @@ fn char_upload_missing_file() {
 }
 
 #[test]
-fn char_upload_overwrite_with_print_only_wins_over_missing_file() {
+fn upload_overwrite_with_print_only_wins_over_missing_file() {
     assert_cli_error(
         &[
             "upload",
@@ -200,14 +193,12 @@ fn char_upload_overwrite_with_print_only_wins_over_missing_file() {
             "--print-only",
             "--overwrite",
         ],
-        &api_error(
-            "--overwrite only applies to --edit-body / --update-comment or the default body append",
-        ),
+        "--overwrite only applies to --edit-body / --update-comment or the default body append",
     );
 }
 
 #[test]
-fn char_upload_checks_auth_before_repo() {
+fn upload_checks_auth_before_repo() {
     assert_cli_error(
         &["upload", FIXTURE, "--repo", "bad", "--issue", "1"],
         NOT_AUTHENTICATED,
@@ -215,28 +206,26 @@ fn char_upload_checks_auth_before_repo() {
 }
 
 #[test]
-fn char_prune_requires_a_mode() {
+fn prune_requires_a_mode() {
     assert_cli_error(
         &["prune", "--repo", "bad"],
-        &api_error(
-            "prune requires either --dry-run (list stale refs) or --confirm (delete stale refs).",
-        ),
+        "prune requires either --dry-run (list stale refs) or --confirm (delete stale refs).",
     );
 }
 
 #[test]
-fn char_prune_rejects_both_modes() {
+fn prune_rejects_both_modes() {
     assert_cli_error(
         &["prune", "--repo", "bad", "--dry-run", "--confirm"],
-        &api_error("--dry-run and --confirm cannot be used together; choose one."),
+        "--dry-run and --confirm cannot be used together; choose one.",
     );
 }
 
 #[test]
-fn char_prune_checks_repo_before_auth() {
+fn prune_checks_repo_before_auth() {
     assert_cli_error(
         &["prune", "--repo", "bad", "--dry-run"],
-        &api_error("invalid --repo 'bad': expected format 'owner/repo' (e.g. 'myorg/myrepo')"),
+        "invalid --repo 'bad': expected format 'owner/repo' (e.g. 'myorg/myrepo')",
     );
     assert_cli_error(&["prune", "--repo", "o/r", "--dry-run"], NOT_AUTHENTICATED);
 }
