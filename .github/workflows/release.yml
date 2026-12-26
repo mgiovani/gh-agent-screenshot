@@ -4,6 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish again
+        required: true
 
 permissions:
   contents: write
@@ -18,11 +23,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             asset_name: gh-agent-screenshot-darwin-amd64
             binary: gh-agent-screenshot
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             asset_name: gh-agent-screenshot-darwin-arm64
             binary: gh-agent-screenshot
           - target: x86_64-unknown-linux-gnu
@@ -40,6 +45,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -64,4 +71,5 @@ jobs:
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: ${{ matrix.asset_name }}
