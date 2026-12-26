@@ -4,7 +4,7 @@ description: Use when asked to attach a screenshot or image to a GitHub issue or
 license: MIT
 metadata:
   author: mgiovani
-  version: "0.3.0"
+  version: "0.3.1"
 ---
 
 ## What It Is
@@ -18,7 +18,7 @@ Each upload creates a blob, assembles a tree and commit, and pushes to a `refs/u
 1. Install the extension, pinned to a released tag (never install unpinned — the
    binary inherits your `gh` token):
    ```sh
-   gh extension install mgiovani/gh-agent-screenshot --pin v0.3.0
+   gh extension install mgiovani/gh-agent-screenshot --pin v0.3.1
    ```
    Upgrading is deliberate: re-run the command with a newer tag.
 2. Authenticate `gh` (the extension inherits the token chain):
