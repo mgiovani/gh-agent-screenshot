@@ -44,6 +44,16 @@ pub enum Error {
     )]
     PartialUpload { stage: String },
 
+    #[error(
+        "Prune stopped after deleting {deleted} of {total} stale upload ref(s). Rerun the same \
+         command to delete the rest. Cause: {source}"
+    )]
+    PartialPrune {
+        deleted: usize,
+        total: usize,
+        source: Box<Error>,
+    },
+
     #[error("Failed to parse GitHub API response: {0}. This is likely a bug; please report it.")]
     Serde(#[from] serde_json::Error),
 

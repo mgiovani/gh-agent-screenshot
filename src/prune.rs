@@ -15,6 +15,15 @@ pub struct PruneReport {
     pub summary: String,
 }
 
+// GitHub allows 900 REST points a minute; ten reads at a time would pass that on a long list.
+fn read_concurrency(ref_count: usize) -> usize {
+    if ref_count <= 800 {
+        10
+    } else {
+        3
+    }
+}
+
 pub async fn run_prune(
     client: &GitHubClient,
     owner: &str,
@@ -25,8 +34,7 @@ pub async fn run_prune(
     let refs = client.list_refs(owner, repo, "uploads/").await?;
 
     let threshold = i64::try_from(older_than_days).unwrap_or(i64::MAX);
-    // GitHub allows 900 REST points a minute; ten reads at a time would pass that on a long list.
-    let concurrency = if refs.len() <= 800 { 10 } else { 3 };
+    let concurrency = read_concurrency(refs.len());
     let mut stale: Vec<_> = stream::iter(refs)
         .map(|info| async move {
             let date = client
@@ -63,12 +71,19 @@ pub async fn run_prune(
         }),
         PruneMode::Confirm => {
             // Serial on purpose: GitHub throttles concurrent writes, and a failure stops the run cleanly.
-            for (info, _) in &stale {
+            for (deleted, (info, _)) in stale.iter().enumerate() {
                 let ref_no_prefix = info
                     .ref_name
                     .strip_prefix("refs/")
                     .unwrap_or(&info.ref_name);
-                client.delete_ref(owner, repo, ref_no_prefix).await?;
+                client
+                    .delete_ref(owner, repo, ref_no_prefix)
+                    .await
+                    .map_err(|source| Error::PartialPrune {
+                        deleted,
+                        total: stale.len(),
+                        source: Box::new(source),
+                    })?;
             }
             Ok(PruneReport {
                 stale_lines: vec![],
@@ -252,6 +267,39 @@ mod tests {
         let result = run_prune(&client(&server), "o", "r", 90, PruneMode::Confirm).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_delete_reports_how_many_were_deleted() {
+        let server = MockServer::start().await;
+        mount_refs(&server, &["a", "b", "c"]).await;
+        for sha in ["a", "b", "c"] {
+            mount_commit(&server, sha, 200).await;
+        }
+        for (name, status, calls) in [("a", 204, 1), ("b", 500, 1), ("c", 204, 0)] {
+            Mock::given(method("DELETE"))
+                .and(path(format!("/repos/o/r/git/refs/uploads/{name}")))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(calls)
+                .mount(&server)
+                .await;
+        }
+
+        let err = run_prune(&client(&server), "o", "r", 90, PruneMode::Confirm)
+            .await
+            .err()
+            .unwrap();
+
+        assert!(err
+            .to_string()
+            .starts_with("Prune stopped after deleting 1 of 3 stale upload ref(s)."));
+        assert!(err.to_string().contains("HTTP 500"));
+    }
+
+    #[test]
+    fn long_ref_lists_are_read_more_slowly() {
+        assert_eq!(read_concurrency(800), 10);
+        assert_eq!(read_concurrency(801), 3);
     }
 
     #[tokio::test]
