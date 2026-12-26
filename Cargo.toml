@@ -15,7 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time"] }
 futures = "0.3"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
