@@ -19,7 +19,7 @@ Your coding agent writes code, opens pull requests, and fixes bugs on its own. I
 ## Install
 
 ```sh
-gh extension install mgiovani/gh-agent-screenshot --pin v0.3.0
+gh extension install mgiovani/gh-agent-screenshot --pin v0.3.1
 
 # Optional: install the agent skill so AI coding agents know how to use it
 npx skills add mgiovani/gh-agent-screenshot
