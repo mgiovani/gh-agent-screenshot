@@ -79,23 +79,20 @@ pub async fn upload_batch(
     let contents = futures::future::try_join_all(file_paths.iter().map(tokio::fs::read)).await?;
 
     let ref_no_prefix = format!("uploads/{}/{}", target.ref_segment(), target.number());
+    let full_ref = format!("refs/{ref_no_prefix}");
 
-    let lookup = async {
-        let Some(r) = client.get_ref(owner, repo, &ref_no_prefix).await? else {
-            return Ok((None, vec![]));
-        };
-        let tree_sha = client
-            .get_commit_tree_sha(owner, repo, &r.object_sha)
-            .await?;
-        Ok((Some(tree_sha), vec![r.object_sha]))
-    };
+    let lookup = client.get_ref_commit(owner, repo, &full_ref);
     let blobs = futures::future::try_join_all(
         contents
             .iter()
             .map(|bytes| client.create_blob(owner, repo, bytes)),
     );
     // If the lookup fails, GitHub garbage-collects the unreferenced blobs.
-    let ((base_tree, parents), blob_shas) = futures::future::try_join(lookup, blobs).await?;
+    let (existing, blob_shas) = futures::future::try_join(lookup, blobs).await?;
+    let (parents, base_tree) = match existing {
+        Some((commit, tree)) => (vec![commit], Some(tree)),
+        None => (vec![], None),
+    };
 
     // Sorted by path so the tree API body is deterministic
     let mut tree_entries: Vec<TreeEntry> = file_names
@@ -132,7 +129,7 @@ pub async fn upload_batch(
             .await?;
     } else {
         client
-            .create_ref(owner, repo, &format!("refs/{ref_no_prefix}"), &commit_sha)
+            .create_ref(owner, repo, &full_ref, &commit_sha)
             .await?;
     }
 
@@ -222,8 +219,10 @@ mod tests {
 
     async fn mock_ref_missing(server: &MockServer, ref_no_prefix: &str) {
         Mock::given(method("GET"))
-            .and(path(format!("/repos/o/r/git/ref/{ref_no_prefix}")))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message": "Not Found"})))
+            .and(path(format!("/repos/o/r/commits/refs/{ref_no_prefix}")))
+            .respond_with(ResponseTemplate::new(422).set_body_json(
+                json!({"message": format!("No commit found for SHA: refs/{ref_no_prefix}")}),
+            ))
             .expect(1)
             .mount(server)
             .await;
@@ -232,21 +231,10 @@ mod tests {
     /// The ref points at commit `oldcommit`, whose tree is `oldtree`.
     async fn mock_ref_exists(server: &MockServer, ref_no_prefix: &str) {
         Mock::given(method("GET"))
-            .and(path(format!("/repos/o/r/git/ref/{ref_no_prefix}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "ref": format!("refs/{ref_no_prefix}"),
-                "object": {"sha": "oldcommit", "type": "commit", "url": "x"}
-            })))
-            .expect(1)
-            .mount(server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/repos/o/r/git/commits/oldcommit"))
+            .and(path(format!("/repos/o/r/commits/refs/{ref_no_prefix}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "sha": "oldcommit",
-                "tree": {"sha": "oldtree", "url": "x"},
-                "parents": []
+                "commit": {"tree": {"sha": "oldtree"}}
             })))
             .expect(1)
             .mount(server)
