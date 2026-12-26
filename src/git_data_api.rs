@@ -1,7 +1,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
-use serde::{Deserialize, Serialize};
+use reqwest::{Method, RequestBuilder, Response};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::json;
 
 use crate::error::{Error, Result};
 
@@ -45,64 +47,47 @@ impl GitHubClient {
         headers
     }
 
-    async fn check_response(resp: reqwest::Response) -> Result<reqwest::Response> {
+    async fn check_response(resp: Response) -> Result<Response> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
         }
+        let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
         match status.as_u16() {
             401 => Err(Error::AuthFailure),
-            403 => {
-                let rate_remaining = resp
-                    .headers()
-                    .get("x-ratelimit-remaining")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("1");
-                if rate_remaining == "0" {
-                    Err(Error::RateLimited { retry_after: None })
-                } else {
-                    let body = resp.text().await.unwrap_or_default();
-                    if body.contains("rate limit exceeded") {
-                        Err(Error::RateLimited { retry_after: None })
-                    } else {
-                        Err(Error::ApiError {
-                            status: 403,
-                            message: body,
-                        })
-                    }
-                }
-            }
-            404 => {
-                let body = resp.text().await.unwrap_or_default();
-                Err(Error::ApiError {
-                    status: 404,
-                    message: body,
-                })
+            403 if header("x-ratelimit-remaining") == Some("0") => {
+                Err(Error::RateLimited { retry_after: None })
             }
             409 => Err(Error::EmptyRepo),
-            422 => {
-                let body = resp.text().await.unwrap_or_default();
-                Err(Error::ApiError {
-                    status: 422,
-                    message: body,
-                })
-            }
-            429 => {
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
-                Err(Error::RateLimited { retry_after })
-            }
-            code => {
-                let body = resp.text().await.unwrap_or_default();
-                Err(Error::ApiError {
-                    status: code,
-                    message: body,
-                })
+            429 => Err(Error::RateLimited {
+                retry_after: header("retry-after").and_then(|s| s.parse().ok()),
+            }),
+            status => {
+                let message = resp.text().await.unwrap_or_default();
+                if status == 403 && message.contains("rate limit exceeded") {
+                    Err(Error::RateLimited { retry_after: None })
+                } else {
+                    Err(Error::ApiError { status, message })
+                }
             }
         }
+    }
+
+    fn request(&self, method: Method, owner: &str, repo: &str, path: &str) -> RequestBuilder {
+        self.http
+            .request(
+                method,
+                format!("{}/repos/{owner}/{repo}/{path}", self.base_url),
+            )
+            .headers(self.auth_headers())
+    }
+
+    async fn send(req: RequestBuilder) -> Result<Response> {
+        Self::check_response(req.send().await?).await
+    }
+
+    async fn fetch<T: DeserializeOwned>(req: RequestBuilder) -> Result<T> {
+        Ok(Self::send(req).await?.json().await?)
     }
 
     pub async fn create_blob(
@@ -111,32 +96,18 @@ impl GitHubClient {
         repo: &str,
         content_bytes: &[u8],
     ) -> Result<String> {
+        // A struct, not json!, which would copy the whole encoded image.
         #[derive(Serialize)]
         struct Body {
             content: String,
             encoding: &'static str,
         }
-        #[derive(Deserialize)]
-        struct Resp {
-            sha: String,
-        }
         let body = Body {
             content: STANDARD.encode(content_bytes),
             encoding: "base64",
         };
-        let resp = self
-            .http
-            .post(format!(
-                "{}/repos/{}/{}/git/blobs",
-                self.base_url, owner, repo
-            ))
-            .headers(self.auth_headers())
-            .json(&body)
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(r.sha)
+        let req = self.request(Method::POST, owner, repo, "git/blobs");
+        Ok(Self::fetch::<Sha>(req.json(&body)).await?.sha)
     }
 
     pub async fn create_tree(
@@ -146,50 +117,16 @@ impl GitHubClient {
         base_tree: Option<&str>,
         entries: &[TreeEntry],
     ) -> Result<String> {
-        #[derive(Serialize)]
-        struct TreeItem<'a> {
-            path: &'a str,
-            mode: &'static str,
-            #[serde(rename = "type")]
-            kind: &'static str,
-            sha: &'a str,
-        }
-        #[derive(Serialize)]
-        struct Body<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            base_tree: Option<&'a str>,
-            tree: Vec<TreeItem<'a>>,
-        }
-        #[derive(Deserialize)]
-        struct Resp {
-            sha: String,
-        }
-        let tree_items: Vec<TreeItem> = entries
+        let tree: Vec<_> = entries
             .iter()
-            .map(|e| TreeItem {
-                path: &e.path,
-                mode: "100644",
-                kind: "blob",
-                sha: &e.sha,
-            })
+            .map(|e| json!({"path": e.path, "mode": "100644", "type": "blob", "sha": e.sha}))
             .collect();
-        let body = Body {
-            base_tree,
-            tree: tree_items,
-        };
-        let resp = self
-            .http
-            .post(format!(
-                "{}/repos/{}/{}/git/trees",
-                self.base_url, owner, repo
-            ))
-            .headers(self.auth_headers())
-            .json(&body)
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(r.sha)
+        let mut body = json!({ "tree": tree });
+        if let Some(base) = base_tree {
+            body["base_tree"] = base.into();
+        }
+        let req = self.request(Method::POST, owner, repo, "git/trees");
+        Ok(Self::fetch::<Sha>(req.json(&body)).await?.sha)
     }
 
     pub async fn create_commit(
@@ -200,34 +137,9 @@ impl GitHubClient {
         tree_sha: &str,
         parents: &[String],
     ) -> Result<String> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            message: &'a str,
-            tree: &'a str,
-            parents: &'a [String],
-        }
-        #[derive(Deserialize)]
-        struct Resp {
-            sha: String,
-        }
-        let body = Body {
-            message,
-            tree: tree_sha,
-            parents,
-        };
-        let resp = self
-            .http
-            .post(format!(
-                "{}/repos/{}/{}/git/commits",
-                self.base_url, owner, repo
-            ))
-            .headers(self.auth_headers())
-            .json(&body)
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(r.sha)
+        let body = json!({"message": message, "tree": tree_sha, "parents": parents});
+        let req = self.request(Method::POST, owner, repo, "git/commits");
+        Ok(Self::fetch::<Sha>(req.json(&body)).await?.sha)
     }
 
     pub async fn get_ref(
@@ -236,34 +148,12 @@ impl GitHubClient {
         repo: &str,
         ref_no_prefix: &str,
     ) -> Result<Option<RefInfo>> {
-        #[derive(Deserialize)]
-        struct ObjectSha {
-            sha: String,
+        let path = format!("git/ref/{ref_no_prefix}");
+        match Self::fetch::<RefResp>(self.request(Method::GET, owner, repo, &path)).await {
+            Ok(r) => Ok(Some(r.into())),
+            Err(Error::ApiError { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
         }
-        #[derive(Deserialize)]
-        struct Resp {
-            #[serde(rename = "ref")]
-            ref_name: String,
-            object: ObjectSha,
-        }
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{}/{}/git/ref/{}",
-                self.base_url, owner, repo, ref_no_prefix
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        if resp.status() == 404 {
-            return Ok(None);
-        }
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(Some(RefInfo {
-            ref_name: r.ref_name,
-            object_sha: r.object.sha,
-        }))
     }
 
     pub async fn create_ref(
@@ -273,24 +163,8 @@ impl GitHubClient {
         full_ref: &str,
         sha: &str,
     ) -> Result<()> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            #[serde(rename = "ref")]
-            full_ref: &'a str,
-            sha: &'a str,
-        }
-        let body = Body { full_ref, sha };
-        let resp = self
-            .http
-            .post(format!(
-                "{}/repos/{}/{}/git/refs",
-                self.base_url, owner, repo
-            ))
-            .headers(self.auth_headers())
-            .json(&body)
-            .send()
-            .await?;
-        Self::check_response(resp).await?;
+        let req = self.request(Method::POST, owner, repo, "git/refs");
+        Self::send(req.json(&json!({"ref": full_ref, "sha": sha}))).await?;
         Ok(())
     }
 
@@ -302,23 +176,9 @@ impl GitHubClient {
         sha: &str,
         force: bool,
     ) -> Result<()> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            sha: &'a str,
-            force: bool,
-        }
-        let body = Body { sha, force };
-        let resp = self
-            .http
-            .patch(format!(
-                "{}/repos/{}/{}/git/refs/{}",
-                self.base_url, owner, repo, ref_no_prefix
-            ))
-            .headers(self.auth_headers())
-            .json(&body)
-            .send()
-            .await?;
-        Self::check_response(resp).await?;
+        let path = format!("git/refs/{ref_no_prefix}");
+        let req = self.request(Method::PATCH, owner, repo, &path);
+        Self::send(req.json(&json!({"sha": sha, "force": force}))).await?;
         Ok(())
     }
 
@@ -328,34 +188,9 @@ impl GitHubClient {
         repo: &str,
         prefix_no_prefix: &str,
     ) -> Result<Vec<RefInfo>> {
-        #[derive(Deserialize)]
-        struct ObjectSha {
-            sha: String,
-        }
-        #[derive(Deserialize)]
-        struct Item {
-            #[serde(rename = "ref")]
-            ref_name: String,
-            object: ObjectSha,
-        }
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{}/{}/git/matching-refs/{}",
-                self.base_url, owner, repo, prefix_no_prefix
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let items: Vec<Item> = resp.json().await?;
-        Ok(items
-            .into_iter()
-            .map(|i| RefInfo {
-                ref_name: i.ref_name,
-                object_sha: i.object.sha,
-            })
-            .collect())
+        let path = format!("git/matching-refs/{prefix_no_prefix}");
+        let refs: Vec<RefResp> = Self::fetch(self.request(Method::GET, owner, repo, &path)).await?;
+        Ok(refs.into_iter().map(RefInfo::from).collect())
     }
 
     pub async fn get_commit_tree_sha(
@@ -365,25 +200,12 @@ impl GitHubClient {
         commit_sha: &str,
     ) -> Result<String> {
         #[derive(Deserialize)]
-        struct TreeInfo {
-            sha: String,
+        struct Commit {
+            tree: Sha,
         }
-        #[derive(Deserialize)]
-        struct CommitResp {
-            tree: TreeInfo,
-        }
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{}/{}/git/commits/{}",
-                self.base_url, owner, repo, commit_sha
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: CommitResp = resp.json().await?;
-        Ok(r.tree.sha)
+        let path = format!("git/commits/{commit_sha}");
+        let commit: Commit = Self::fetch(self.request(Method::GET, owner, repo, &path)).await?;
+        Ok(commit.tree.sha)
     }
 
     pub async fn get_commit_date(
@@ -393,39 +215,21 @@ impl GitHubClient {
         commit_sha: &str,
     ) -> Result<DateTime<Utc>> {
         #[derive(Deserialize)]
-        struct CommitterInfo {
+        struct Committer {
             date: DateTime<Utc>,
         }
         #[derive(Deserialize)]
-        struct CommitResp {
-            committer: CommitterInfo,
+        struct Commit {
+            committer: Committer,
         }
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{}/{}/git/commits/{}",
-                self.base_url, owner, repo, commit_sha
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: CommitResp = resp.json().await?;
-        Ok(r.committer.date)
+        let path = format!("git/commits/{commit_sha}");
+        let commit: Commit = Self::fetch(self.request(Method::GET, owner, repo, &path)).await?;
+        Ok(commit.committer.date)
     }
 
     pub async fn delete_ref(&self, owner: &str, repo: &str, ref_no_prefix: &str) -> Result<()> {
-        let resp = self
-            .http
-            .delete(format!(
-                "{}/repos/{}/{}/git/refs/{}",
-                self.base_url, owner, repo, ref_no_prefix
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        // 204 No Content is success; check_response treats all 2xx as Ok
-        Self::check_response(resp).await?;
+        let path = format!("git/refs/{ref_no_prefix}");
+        Self::send(self.request(Method::DELETE, owner, repo, &path)).await?;
         Ok(())
     }
 
@@ -437,28 +241,37 @@ impl GitHubClient {
         issue_or_pr_number: u32,
         body: &str,
     ) -> Result<u64> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            body: &'a str,
-        }
         #[derive(Deserialize)]
-        struct Resp {
+        struct Comment {
             id: u64,
         }
-        let b = Body { body };
-        let resp = self
-            .http
-            .post(format!(
-                "{}/repos/{}/{}/issues/{}/comments",
-                self.base_url, owner, repo, issue_or_pr_number
-            ))
-            .headers(self.auth_headers())
-            .json(&b)
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(r.id)
+        let path = format!("issues/{issue_or_pr_number}/comments");
+        let req = self.request(Method::POST, owner, repo, &path);
+        Ok(Self::fetch::<Comment>(req.json(&json!({ "body": body })))
+            .await?
+            .id)
+    }
+
+    async fn get_body(&self, owner: &str, repo: &str, path: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Resp {
+            body: Option<String>,
+        }
+        let resp: Resp = Self::fetch(self.request(Method::GET, owner, repo, path)).await?;
+        Ok(resp.body.unwrap_or_default())
+    }
+
+    async fn patch_body(&self, owner: &str, repo: &str, path: &str, body: &str) -> Result<()> {
+        let req = self.request(Method::PATCH, owner, repo, path);
+        Self::send(req.json(&json!({ "body": body }))).await?;
+        Ok(())
+    }
+
+    // ponytail: read-then-PATCH is a TOCTOU race under concurrent edits; acceptable for a screenshot tool.
+    async fn append(&self, owner: &str, repo: &str, path: &str, addition: &str) -> Result<()> {
+        let existing = self.get_body(owner, repo, path).await?;
+        self.patch_body(owner, repo, path, &append_body(&existing, addition))
+            .await
     }
 
     pub async fn update_comment(
@@ -468,23 +281,8 @@ impl GitHubClient {
         comment_id: u64,
         body: &str,
     ) -> Result<()> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            body: &'a str,
-        }
-        let b = Body { body };
-        let resp = self
-            .http
-            .patch(format!(
-                "{}/repos/{}/{}/issues/comments/{}",
-                self.base_url, owner, repo, comment_id
-            ))
-            .headers(self.auth_headers())
-            .json(&b)
-            .send()
-            .await?;
-        Self::check_response(resp).await?;
-        Ok(())
+        self.patch_body(owner, repo, &format!("issues/comments/{comment_id}"), body)
+            .await
     }
 
     pub async fn patch_issue_body(
@@ -494,23 +292,8 @@ impl GitHubClient {
         issue_number: u32,
         body: &str,
     ) -> Result<()> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            body: &'a str,
-        }
-        let b = Body { body };
-        let resp = self
-            .http
-            .patch(format!(
-                "{}/repos/{}/{}/issues/{}",
-                self.base_url, owner, repo, issue_number
-            ))
-            .headers(self.auth_headers())
-            .json(&b)
-            .send()
-            .await?;
-        Self::check_response(resp).await?;
-        Ok(())
+        self.patch_body(owner, repo, &format!("issues/{issue_number}"), body)
+            .await
     }
 
     pub async fn patch_pr_body(
@@ -520,23 +303,8 @@ impl GitHubClient {
         pr_number: u32,
         body: &str,
     ) -> Result<()> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            body: &'a str,
-        }
-        let b = Body { body };
-        let resp = self
-            .http
-            .patch(format!(
-                "{}/repos/{}/{}/pulls/{}",
-                self.base_url, owner, repo, pr_number
-            ))
-            .headers(self.auth_headers())
-            .json(&b)
-            .send()
-            .await?;
-        Self::check_response(resp).await?;
-        Ok(())
+        self.patch_body(owner, repo, &format!("pulls/{pr_number}"), body)
+            .await
     }
 
     pub async fn get_issue_body(
@@ -545,41 +313,13 @@ impl GitHubClient {
         repo: &str,
         issue_number: u32,
     ) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Resp {
-            body: Option<String>,
-        }
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{}/{}/issues/{}",
-                self.base_url, owner, repo, issue_number
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(r.body.unwrap_or_default())
+        self.get_body(owner, repo, &format!("issues/{issue_number}"))
+            .await
     }
 
     pub async fn get_pr_body(&self, owner: &str, repo: &str, pr_number: u32) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Resp {
-            body: Option<String>,
-        }
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{}/{}/pulls/{}",
-                self.base_url, owner, repo, pr_number
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(r.body.unwrap_or_default())
+        self.get_body(owner, repo, &format!("pulls/{pr_number}"))
+            .await
     }
 
     pub async fn get_comment_body(
@@ -588,25 +328,9 @@ impl GitHubClient {
         repo: &str,
         comment_id: u64,
     ) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Resp {
-            body: Option<String>,
-        }
-        let resp = self
-            .http
-            .get(format!(
-                "{}/repos/{}/{}/issues/comments/{}",
-                self.base_url, owner, repo, comment_id
-            ))
-            .headers(self.auth_headers())
-            .send()
-            .await?;
-        let resp = Self::check_response(resp).await?;
-        let r: Resp = resp.json().await?;
-        Ok(r.body.unwrap_or_default())
+        self.get_body(owner, repo, &format!("issues/comments/{comment_id}"))
+            .await
     }
-
-    // ponytail: read-then-PATCH is a TOCTOU race under concurrent edits; acceptable for a screenshot tool.
 
     pub async fn append_issue_body(
         &self,
@@ -615,8 +339,7 @@ impl GitHubClient {
         issue_number: u32,
         addition: &str,
     ) -> Result<()> {
-        let existing = self.get_issue_body(owner, repo, issue_number).await?;
-        self.patch_issue_body(owner, repo, issue_number, &append_body(&existing, addition))
+        self.append(owner, repo, &format!("issues/{issue_number}"), addition)
             .await
     }
 
@@ -627,8 +350,7 @@ impl GitHubClient {
         pr_number: u32,
         addition: &str,
     ) -> Result<()> {
-        let existing = self.get_pr_body(owner, repo, pr_number).await?;
-        self.patch_pr_body(owner, repo, pr_number, &append_body(&existing, addition))
+        self.append(owner, repo, &format!("pulls/{pr_number}"), addition)
             .await
     }
 
@@ -639,9 +361,13 @@ impl GitHubClient {
         comment_id: u64,
         addition: &str,
     ) -> Result<()> {
-        let existing = self.get_comment_body(owner, repo, comment_id).await?;
-        self.update_comment(owner, repo, comment_id, &append_body(&existing, addition))
-            .await
+        self.append(
+            owner,
+            repo,
+            &format!("issues/comments/{comment_id}"),
+            addition,
+        )
+        .await
     }
 }
 
@@ -664,11 +390,31 @@ pub struct RefInfo {
     pub object_sha: String,
 }
 
+#[derive(Deserialize)]
+struct Sha {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct RefResp {
+    #[serde(rename = "ref")]
+    ref_name: String,
+    object: Sha,
+}
+
+impl From<RefResp> for RefInfo {
+    fn from(r: RefResp) -> Self {
+        Self {
+            ref_name: r.ref_name,
+            object_sha: r.object.sha,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use serde_json::json;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -926,124 +672,174 @@ mod tests {
 
     // Error mapping tests
 
-    #[tokio::test]
-    async fn error_401_maps_to_auth_failure() {
+    async fn blob_error(response: ResponseTemplate) -> Error {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/repos/o/r/git/blobs"))
-            .respond_with(ResponseTemplate::new(401).set_body_json(json!({"message":"Bad creds"})))
+            .respond_with(response)
+            .expect(1)
             .mount(&server)
             .await;
-        let err = client(&server)
+        client(&server)
             .create_blob("o", "r", b"x")
             .await
-            .unwrap_err();
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn error_401_maps_to_auth_failure() {
+        let err =
+            blob_error(ResponseTemplate::new(401).set_body_json(json!({"message":"Bad creds"})))
+                .await;
         assert!(matches!(err, Error::AuthFailure));
     }
 
     #[tokio::test]
     async fn error_403_with_rate_limit_header_zero_maps_to_rate_limited() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(403)
-                    .append_header("x-ratelimit-remaining", "0")
-                    .set_body_json(json!({"message":"Forbidden"})),
-            )
-            .mount(&server)
-            .await;
-        let err = client(&server)
-            .create_blob("o", "r", b"x")
-            .await
-            .unwrap_err();
+        let err = blob_error(
+            ResponseTemplate::new(403)
+                .append_header("x-ratelimit-remaining", "0")
+                .set_body_json(json!({"message":"Forbidden"})),
+        )
+        .await;
         assert!(matches!(err, Error::RateLimited { .. }));
     }
 
     #[tokio::test]
     async fn error_403_without_rate_limit_header_maps_to_api_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message":"Forbidden"})))
-            .mount(&server)
-            .await;
-        let err = client(&server)
-            .create_blob("o", "r", b"x")
-            .await
-            .unwrap_err();
+        let err =
+            blob_error(ResponseTemplate::new(403).set_body_json(json!({"message":"Forbidden"})))
+                .await;
         assert!(matches!(err, Error::ApiError { status: 403, .. }));
     }
 
     #[tokio::test]
     async fn error_404_from_non_get_ref_maps_to_api_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({"message":"Not Found"})))
-            .mount(&server)
-            .await;
-        let err = client(&server)
-            .create_blob("o", "r", b"x")
-            .await
-            .unwrap_err();
+        let err =
+            blob_error(ResponseTemplate::new(404).set_body_json(json!({"message":"Not Found"})))
+                .await;
         assert!(matches!(err, Error::ApiError { status: 404, .. }));
     }
 
     #[tokio::test]
     async fn error_409_maps_to_empty_repo() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(ResponseTemplate::new(409).set_body_json(json!({"message":"conflict"})))
-            .mount(&server)
-            .await;
-        let err = client(&server)
-            .create_blob("o", "r", b"x")
-            .await
-            .unwrap_err();
+        let err =
+            blob_error(ResponseTemplate::new(409).set_body_json(json!({"message":"conflict"})))
+                .await;
         assert!(matches!(err, Error::EmptyRepo));
     }
 
     #[tokio::test]
     async fn error_422_maps_to_api_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(422).set_body_json(json!({"message":"Unprocessable"})),
-            )
-            .mount(&server)
-            .await;
-        let err = client(&server)
-            .create_blob("o", "r", b"x")
-            .await
-            .unwrap_err();
+        let err = blob_error(
+            ResponseTemplate::new(422).set_body_json(json!({"message":"Unprocessable"})),
+        )
+        .await;
         assert!(matches!(err, Error::ApiError { status: 422, .. }));
     }
 
     #[tokio::test]
     async fn error_429_with_retry_after_header() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/repos/o/r/git/blobs"))
-            .respond_with(
-                ResponseTemplate::new(429)
-                    .append_header("retry-after", "30")
-                    .set_body_json(json!({"message":"too many requests"})),
-            )
-            .mount(&server)
-            .await;
-        let err = client(&server)
-            .create_blob("o", "r", b"x")
-            .await
-            .unwrap_err();
+        let err = blob_error(
+            ResponseTemplate::new(429)
+                .append_header("retry-after", "30")
+                .set_body_json(json!({"message":"too many requests"})),
+        )
+        .await;
         assert!(matches!(
             err,
             Error::RateLimited {
                 retry_after: Some(30)
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn char_403_with_rate_limit_text_maps_to_rate_limited() {
+        let err =
+            blob_error(ResponseTemplate::new(403).set_body_string("API rate limit exceeded for x"))
+                .await;
+        assert!(matches!(err, Error::RateLimited { retry_after: None }));
+    }
+
+    #[tokio::test]
+    async fn char_other_statuses_keep_code_and_raw_body() {
+        for code in [304, 403, 404, 422, 500] {
+            let body = if code == 304 { "" } else { "raw body" };
+            let err = blob_error(ResponseTemplate::new(code).set_body_string(body)).await;
+            assert!(
+                matches!(&err, Error::ApiError { status, message } if *status == code && message == body),
+                "{code}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn char_429_without_numeric_retry_after_has_none() {
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        for response in [
+            ResponseTemplate::new(429),
+            ResponseTemplate::new(429).append_header("retry-after", date),
+        ] {
+            let err = blob_error(response).await;
+            assert!(matches!(err, Error::RateLimited { retry_after: None }));
+        }
+    }
+
+    #[tokio::test]
+    async fn char_success_with_undecodable_body_maps_to_network() {
+        let err = blob_error(ResponseTemplate::new(201)).await;
+        assert!(matches!(err, Error::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn char_get_ref_maps_non_404_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+        let result = client(&server).get_ref("o", "r", "x").await;
+        assert!(matches!(result, Err(Error::EmptyRepo)));
+    }
+
+    #[tokio::test]
+    async fn char_get_commit_tree_sha_reads_nested_sha_and_sends_api_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/commits/abc"))
+            .and(header("authorization", "Bearer test-token"))
+            .and(header("accept", "application/vnd.github+json"))
+            .and(header("x-github-api-version", "2022-11-28"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"sha": "abc", "tree": {"sha": "treesha"}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let sha = client(&server)
+            .get_commit_tree_sha("o", "r", "abc")
+            .await
+            .unwrap();
+        assert_eq!(sha, "treesha");
+    }
+
+    #[tokio::test]
+    async fn char_unit_methods_accept_empty_2xx_body() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200))
+            .expect(6)
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        c.create_ref("o", "r", "refs/x", "s").await.unwrap();
+        c.update_ref("o", "r", "x", "s", false).await.unwrap();
+        c.delete_ref("o", "r", "x").await.unwrap();
+        c.update_comment("o", "r", 1, "b").await.unwrap();
+        c.patch_issue_body("o", "r", 1, "b").await.unwrap();
+        c.patch_pr_body("o", "r", 1, "b").await.unwrap();
     }
 
     #[tokio::test]
