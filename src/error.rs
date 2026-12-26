@@ -2,6 +2,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    #[error("{0}")]
+    InvalidInput(String),
+
     #[error(
         "Not authenticated with GitHub. Run 'gh auth login' to set up credentials, then retry."
     )]

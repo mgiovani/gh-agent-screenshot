@@ -76,17 +76,14 @@ async fn prune_cmd(args: PruneArgs) -> Result<()> {
         (true, false) => PruneMode::DryRun,
         (false, true) => PruneMode::Confirm,
         (true, true) => {
-            return Err(Error::ApiError {
-                status: 0,
-                message: "--dry-run and --confirm cannot be used together; choose one.".into(),
-            })
+            return Err(Error::InvalidInput(
+                "--dry-run and --confirm cannot be used together; choose one.".into(),
+            ))
         }
-        (false, false) => {
-            return Err(Error::ApiError {
-                status: 0,
-                message: "prune requires either --dry-run (list stale refs) or --confirm (delete stale refs).".into(),
-            })
-        }
+        (false, false) => return Err(Error::InvalidInput(
+            "prune requires either --dry-run (list stale refs) or --confirm (delete stale refs)."
+                .into(),
+        )),
     };
 
     let (owner, repo) = args.split_repo()?;

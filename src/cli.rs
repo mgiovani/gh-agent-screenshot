@@ -77,16 +77,14 @@ pub struct PruneArgs {
 }
 
 pub fn split_repo(repo: &str) -> Result<(String, String)> {
-    let Some((owner, r)) = repo.split_once('/') else {
-        return Err(Error::ApiError {
-            status: 0,
-            message: format!(
-                "invalid --repo '{}': expected format 'owner/repo' (e.g. 'myorg/myrepo')",
-                repo
-            ),
-        });
-    };
-    Ok((owner.to_string(), r.to_string()))
+    match repo.split_once('/') {
+        Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
+            Ok((owner.to_string(), name.to_string()))
+        }
+        _ => Err(Error::InvalidInput(format!(
+            "invalid --repo '{repo}': expected format 'owner/repo' (e.g. 'myorg/myrepo')"
+        ))),
+    }
 }
 
 impl UploadArgs {
@@ -121,10 +119,9 @@ impl UploadArgs {
                 WriteMode::PrintOnly | WriteMode::NewComment
             )
         {
-            return Err(Error::ApiError {
-                status: 0,
-                message: "--overwrite only applies to --edit-body / --update-comment or the default body append".into(),
-            });
+            return Err(Error::InvalidInput(
+                "--overwrite only applies to --edit-body / --update-comment or the default body append".into(),
+            ));
         }
         Ok(())
     }
@@ -155,6 +152,14 @@ mod tests {
 
     fn parse_flags(flags: &[&str]) -> std::result::Result<UploadArgs, clap::Error> {
         parse_upload(&[&["a.png", "--repo", "o/r", "--issue", "1"], flags].concat())
+    }
+
+    #[test]
+    fn repo_must_be_exactly_owner_and_name() {
+        assert_eq!(split_repo("o/r").unwrap(), ("o".into(), "r".into()));
+        for bad in ["o", "/r", "o/", "a/b/c", "o/r/"] {
+            assert!(split_repo(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
