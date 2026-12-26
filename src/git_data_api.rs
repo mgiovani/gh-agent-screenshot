@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -9,6 +11,11 @@ use crate::error::{Error, Result};
 
 const GITHUB_API: &str = "https://api.github.com";
 const API_VERSION: &str = "2022-11-28";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// Covers sending the image, so a large one on a slow link needs far longer than other calls.
+const BLOB_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_RATE_LIMIT_WAIT_SECS: u64 = 120;
 
 pub struct GitHubClient {
     pub http: reqwest::Client,
@@ -23,7 +30,11 @@ impl GitHubClient {
 
     pub fn with_base_url(token: String, base_url: String) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .expect("the TLS backend must initialize"),
             base_url,
             token,
         }
@@ -48,28 +59,25 @@ impl GitHubClient {
     }
 
     async fn check_response(resp: Response) -> Result<Response> {
-        let status = resp.status();
-        if status.is_success() {
+        if resp.status().is_success() {
             return Ok(resp);
         }
+        let status = resp.status().as_u16();
         let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
-        match status.as_u16() {
+        let quota_spent = header("x-ratelimit-remaining") == Some("0");
+        let retry_after: Option<u64> = header("retry-after").and_then(|s| s.parse().ok());
+        let message = resp.text().await.unwrap_or_default();
+        let rate_limited =
+            status == 429 || quota_spent || retry_after.is_some() || message.contains("rate limit");
+        match status {
             401 => Err(Error::AuthFailure),
-            403 if header("x-ratelimit-remaining") == Some("0") => {
-                Err(Error::RateLimited { retry_after: None })
-            }
-            409 => Err(Error::EmptyRepo),
-            429 => Err(Error::RateLimited {
-                retry_after: header("retry-after").and_then(|s| s.parse().ok()),
+            403 | 429 if rate_limited => Err(Error::RateLimited {
+                // GitHub asks for a minute when a secondary limit names no delay.
+                retry_after: retry_after
+                    .or((!quota_spent && message.contains("secondary rate limit")).then_some(60)),
             }),
-            status => {
-                let message = resp.text().await.unwrap_or_default();
-                if status == 403 && message.contains("rate limit exceeded") {
-                    Err(Error::RateLimited { retry_after: None })
-                } else {
-                    Err(Error::ApiError { status, message })
-                }
-            }
+            409 => Err(Error::EmptyRepo),
+            _ => Err(Error::ApiError { status, message }),
         }
     }
 
@@ -83,7 +91,21 @@ impl GitHubClient {
     }
 
     async fn send(req: RequestBuilder) -> Result<Response> {
-        Self::check_response(req.send().await?).await
+        let retry = req.try_clone();
+        match (Self::check_response(req.send().await?).await, retry) {
+            // GitHub did not run the rejected request, so even a write is safe to repeat.
+            (
+                Err(Error::RateLimited {
+                    retry_after: Some(secs),
+                }),
+                Some(retry),
+            ) if secs <= MAX_RATE_LIMIT_WAIT_SECS => {
+                eprintln!("GitHub rate limit reached; retrying in {secs} seconds.");
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                Self::check_response(retry.send().await?).await
+            }
+            (result, _) => result,
+        }
     }
 
     async fn fetch<T: DeserializeOwned>(req: RequestBuilder) -> Result<T> {
@@ -106,7 +128,9 @@ impl GitHubClient {
             content: STANDARD.encode(content_bytes),
             encoding: "base64",
         };
-        let req = self.request(Method::POST, owner, repo, "git/blobs");
+        let req = self
+            .request(Method::POST, owner, repo, "git/blobs")
+            .timeout(BLOB_TIMEOUT);
         Ok(Self::fetch::<Sha>(req.json(&body)).await?.sha)
     }
 
@@ -742,20 +766,20 @@ mod tests {
     async fn error_429_with_retry_after_header() {
         let err = blob_error(
             ResponseTemplate::new(429)
-                .append_header("retry-after", "30")
+                .append_header("retry-after", "3600")
                 .set_body_json(json!({"message":"too many requests"})),
         )
         .await;
         assert!(matches!(
             err,
             Error::RateLimited {
-                retry_after: Some(30)
+                retry_after: Some(3600)
             }
         ));
     }
 
     #[tokio::test]
-    async fn char_403_with_rate_limit_text_maps_to_rate_limited() {
+    async fn status_403_with_rate_limit_text_maps_to_rate_limited() {
         let err =
             blob_error(ResponseTemplate::new(403).set_body_string("API rate limit exceeded for x"))
                 .await;
@@ -763,7 +787,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn char_other_statuses_keep_code_and_raw_body() {
+    async fn secondary_limit_403_is_rate_limited_not_a_permissions_error() {
+        let response = ResponseTemplate::new(403)
+            .append_header("retry-after", "3600")
+            .set_body_string("You have exceeded a secondary rate limit");
+        let err = blob_error(response).await;
+        assert!(matches!(
+            err,
+            Error::RateLimited {
+                retry_after: Some(3600)
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn secondary_limit_without_a_delay_waits_a_minute() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string("You have exceeded a secondary rate limit"),
+            )
+            .mount(&server)
+            .await;
+        let response = reqwest::get(server.uri()).await.unwrap();
+        let err = GitHubClient::check_response(response).await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::RateLimited {
+                retry_after: Some(60)
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_request_waits_then_repeats_with_its_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).append_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::body_json(
+                json!({"content": "eA==", "encoding": "base64"}),
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"sha": "s"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let start = std::time::Instant::now();
+        let sha = client(&server).create_blob("o", "r", b"x").await.unwrap();
+        assert_eq!(sha, "s");
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn other_statuses_keep_code_and_raw_body() {
         for code in [304, 403, 404, 422, 500] {
             let body = if code == 304 { "" } else { "raw body" };
             let err = blob_error(ResponseTemplate::new(code).set_body_string(body)).await;
@@ -775,7 +856,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn char_429_without_numeric_retry_after_has_none() {
+    async fn status_429_without_numeric_retry_after_has_none() {
         let date = "Wed, 21 Oct 2026 07:28:00 GMT";
         for response in [
             ResponseTemplate::new(429),
@@ -787,13 +868,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn char_success_with_undecodable_body_maps_to_network() {
+    async fn success_with_undecodable_body_maps_to_network() {
         let err = blob_error(ResponseTemplate::new(201)).await;
         assert!(matches!(err, Error::Network(_)));
     }
 
     #[tokio::test]
-    async fn char_get_ref_maps_non_404_errors() {
+    async fn get_ref_maps_non_404_errors() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(409))
@@ -804,7 +885,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn char_get_commit_tree_sha_reads_nested_sha_and_sends_api_headers() {
+    async fn get_commit_tree_sha_reads_nested_sha_and_sends_api_headers() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/repos/o/r/git/commits/abc"))
@@ -826,7 +907,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn char_unit_methods_accept_empty_2xx_body() {
+    async fn unit_methods_accept_empty_2xx_body() {
         let server = MockServer::start().await;
         Mock::given(wiremock::matchers::any())
             .respond_with(ResponseTemplate::new(200))

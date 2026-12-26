@@ -25,8 +25,8 @@ pub enum Error {
     IssueNotFound { repo: String, number: u32 },
 
     #[error(
-        "GitHub API call failed (HTTP 429). You may be rate-limited. Wait a moment and retry. \
-         Retry after: {retry_after:?} seconds."
+        "GitHub rate limit reached. Wait {} and retry.",
+        .retry_after.map_or("up to an hour".into(), |secs| format!("{secs} seconds"))
     )]
     RateLimited { retry_after: Option<u64> },
 
